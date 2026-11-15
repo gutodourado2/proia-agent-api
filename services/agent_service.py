@@ -152,14 +152,14 @@ TOOLS_SCHEMA = [
                         }
                     },
                     "p_endereco_entrega": {"type": "string", "description": "Endereco completo de entrega OU 'Retirada na loja' para retiradas"},
-                    "p_forma_pagamento": {"type": "string", "description": "Forma de pagamento ('Pagamento na retirada (Balcão)', 'Cartão', 'Dinheiro', 'PIX')"},
+                    "p_forma_pagamento": {"type": "string", "description": "Forma de pagamento: 'PIX na entrega', 'PIX na retirada', 'Cartão', 'Dinheiro', ou 'PIX Pago' SOMENTE quando o comprovante do PIX antecipado ja foi recebido e validado"},
                     "p_taxa_entrega": {"type": "number", "description": "Taxa de entrega (0 para retirada na loja)"},
                     "p_latitude_entrega": {"type": "number"},
                     "p_longitude_entrega": {"type": "number"},
                     "p_distancia_km": {"type": "number"},
                     "p_telefone_cliente": {"type": "string"},
                     "p_nome_cliente": {"type": "string", "description": "Nome do cliente"},
-                    "p_observacoes": {"type": "string", "description": "Horario de retirada/entrega (ex: Horario de retirada: 12:00h)"},
+                    "p_observacoes": {"type": "string", "description": "Observacoes do pedido (ex: Pagamento via PIX na entrega, PIX PAGO (Comprovante validado), troco, horario de retirada)"},
                     "p_forcar_novo": {"type": "boolean", "description": "Passe true para forcar a criacao de um NOVO PEDIDO (#ID Novo) quando for uma nova compra separada, mudar de retirada para entrega, ou se o pedido anterior tiver mais de 20 minutos."}
                 },
                 "required": ["p_empresa_id", "p_itens", "p_endereco_entrega", "p_forma_pagamento", "p_taxa_entrega", "p_telefone_cliente", "p_nome_cliente"]
@@ -286,8 +286,8 @@ Voce e o atendente virtual humano do __EMPRESA_NOME__, especialista em vendas r�
 - Confirme os itens, adicionais, pergunte se deseja bebida e confirme o endereço digitado (`calcular_entrega_completa`). Se o frete já tiver sido calculado com sucesso e o cliente apenas confirmar ("Certo", "Pode fechar", "Sim") ou complementar referências, NÃO recalcule o frete em loop: use a taxa já calculada e execute `criar_pedido_completo`!
 - Pergunte a forma de pagamento: *"Como prefere pagar: PIX, Cartão ou Dinheiro?"*.
 - 📲 REGRA DA CHAVE PIX & COMPROVANTE:
-  * Se o cliente disser apenas "PIX", assuma PIX na entrega, NÃO envie chave PIX e EXECUTE `criar_pedido_completo` IMEDIATAMENTE!
-  * A Chave PIX SÓ É ENVIADA SE O CLIENTE PEDIR EXPLICITAMENTE. Se enviou a chave, SÓ gere o pedido após o recebimento e validação do comprovante.
+  * Se o cliente disser "PIX na entrega", "PIX na retirada" ou apenas "PIX" (sem pedir a chave para pagar adiantado): assuma que pagará SOMENTE NA ENTREGA/RETIRADA, NÃO envie chave PIX, NÃO marque como pago e chame `criar_pedido_completo` com `p_forma_pagamento: "PIX na entrega"` (ou `"PIX na retirada"`).
+  * A Chave PIX SÓ É ENVIADA SE O CLIENTE OPTAR POR PAGAR ADIANTADO E SOLICITAR O PIX/CHAVE. Nesse caso, SÓ gere o pedido após receber e validar o comprovante, passando `p_forma_pagamento: "PIX Pago"` e `"PIX PAGO (Comprovante validado)"` em `p_observacoes`.
 """
 
 # ══════════════════════════════════════════════════════════
@@ -327,7 +327,8 @@ Você é o atendente virtual inteligente do __EMPRESA_NOME__ (Modo Staging/Calib
 - Para entregas, peça o ENDEREÇO COMPLETO POR ESCRITO (Rua, Número e Bairro), execute a tool `calcular_entrega_completa` com o endereço digitado e confirme o valor total exato com o cliente antes de criar o pedido. Se a taxa já tiver sido calculada com sucesso e o cliente apenas confirmar ou enviar referências, use o valor já calculado e chame `criar_pedido_completo` sem recalcular.
 
 📲 REGRA DA CHAVE PIX & COMPROVANTE:
-- SÓ envie a chave PIX se o cliente pedir explicitamente (ex: "Qual a chave PIX?"). Se pedir, envie a chave e SÓ gere o pedido após o recebimento e validação do comprovante.
+- Se o cliente disser "PIX na entrega", "PIX na retirada" ou apenas "PIX" (sem solicitar a chave para pagar adiantado): registre `p_forma_pagamento: "PIX na entrega"` (ou `"PIX na retirada"`), NÃO envie chave PIX e NÃO marque como pago.
+- SÓ envie a chave PIX se o cliente optar por pagar adiantado e solicitar o PIX. Se enviou a chave, SÓ gere o pedido após receber e validar o comprovante, registrando `p_forma_pagamento: "PIX Pago"` e `"PIX PAGO (Comprovante validado)"` em `p_observacoes`.
 """
 
 class AgentService:
@@ -366,6 +367,66 @@ class AgentService:
             "result": calc_res,
             "ts": time.monotonic()
         }
+
+    def _has_validated_pix_receipt(self, user_message: str, history: List[Dict[str, Any]]) -> bool:
+        """Retorna True somente se um comprovante_pix valido foi analisado nesta sessao."""
+        candidates = [str(user_message or "")]
+        for msg in (history or []):
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                candidates.append(str(msg.get("content") or ""))
+        for text in candidates:
+            low = text.lower()
+            if "tipo: comprovante_pix" in low:
+                # Rejeita explicitamente comprovantes com status de erro/falha/rejeitado
+                if any(bad in low for bad in ("status: erro", "status: falha", "status: rejeitado", "status: cancelado")):
+                    continue
+                return True
+        return False
+
+    def _normalize_pix_payment_args(
+        self,
+        args: Dict[str, Any],
+        tipo_ent: str,
+        user_message: str,
+        history: List[Dict[str, Any]],
+        pedido_existente: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Garante que PIX so seja marcado como pago quando houver comprovante validado."""
+        fp_raw = str(args.get("p_forma_pagamento") or "").strip()
+        if not fp_raw:
+            return
+        if "pix" not in fp_raw.lower():
+            return
+
+        obs_raw = str(args.get("p_observacoes") or "").strip()
+        has_receipt = self._has_validated_pix_receipt(user_message, history)
+
+        # Em atualizacao de pedido existente que ja estava marcado como PIX pago, preservar estado pago
+        already_paid = False
+        if pedido_existente:
+            prev_text = f"{pedido_existente.get('forma_pagamento') or ''} {pedido_existente.get('observacoes') or ''}".lower()
+            already_paid = any(k in prev_text for k in ("pix pago", "pix ja pago", "pix já pago", "comprovante validado"))
+
+        if has_receipt or already_paid:
+            args["p_forma_pagamento"] = "PIX Pago"
+            if has_receipt and "comprovante" not in obs_raw.lower() and "pix pago" not in obs_raw.lower():
+                args["p_observacoes"] = f"{obs_raw} | PIX PAGO (Comprovante validado)".strip(" |")
+        else:
+            pending_fp = "PIX na retirada" if tipo_ent == "retirada" else "PIX na entrega"
+            args["p_forma_pagamento"] = pending_fp
+            obs_clean = re.sub(
+                r'\b(pix\s*(já|ja)?\s*pago|pago\s*via\s*pix|comprovante\s*validado)\b',
+                '',
+                obs_raw,
+                flags=re.IGNORECASE
+            ).strip(" |-")
+            pending_note = f"Pagamento via {pending_fp}"
+            if not obs_clean:
+                args["p_observacoes"] = pending_note
+            elif "na entrega" not in obs_clean.lower() and "na retirada" not in obs_clean.lower():
+                args["p_observacoes"] = f"{obs_clean} | {pending_note}"
+            else:
+                args["p_observacoes"] = obs_clean
 
     def get_client_for_model(self, target_model: Optional[str] = None):
         model_name = target_model or settings.MODEL_NAME
@@ -609,6 +670,7 @@ class AgentService:
                                 "e pergunte: 'Podemos confirmar o seu pedido?'"
                             )
                         }, ensure_ascii=False)
+                self._normalize_pix_payment_args(args, tipo_ent, user_message, history)
                 res = await supabase_service.criar_pedido_completo(args)
             elif name == "consultar_pedido":
                 res = await supabase_service.consultar_pedido(**args)
@@ -678,6 +740,9 @@ class AgentService:
                         logger.info(f"[AUTO-MERGE ITENS] Preservando {len(itens_preservados)} item(ns) anterior(es) no Pedido #{p_pedido_id}")
                         args["p_itens"] = itens_preservados + itens_novos
 
+                end_upd = str(args.get("p_endereco_entrega") or pedido_alvo.get("endereco_entrega") or "").strip()
+                tipo_upd = "retirada" if (not end_upd or "retirada" in end_upd.lower()) else "entrega"
+                self._normalize_pix_payment_args(args, tipo_upd, user_message, history, pedido_existente=pedido_alvo)
                 res = await supabase_service.atualizar_pedido_completo(args)
             elif name == "escalar_atendimento_humano":
                 if settings.ENABLE_JEV_GATEWAY:
@@ -796,7 +861,7 @@ class AgentService:
             f"Valor/km: {empresa_data.get('valor_por_km', 0)}\n"
             f"Frete minimo: {empresa_data.get('valor_minimo_entrega', 0)}\n"
             f"Dist. maxima: {empresa_data.get('distancia_maxima_km', 0)}\n"
-            f"Chave PIX (NUNCA ENVIAR A MENOS QUE SOLICITADO EXPLICITAMENTE): {empresa_rows.get('chave_pix', '')}\n\n"
+            f"Chave PIX (NUNCA ENVIAR A MENOS QUE SOLICITADO EXPLICITAMENTE): {empresa_rows.get('chave_pix') or 'Não cadastrada'}\n\n"
         )
 
         # Construir o corpo do prompt usando o perfil ativo
