@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import httpx
 from config import settings
@@ -43,7 +44,7 @@ class EvolutionService:
                 return False
 
     async def send_text_message(self, instance: str, remote_jid: str, text: str) -> bool:
-        """Envia mensagem de texto via Evolution API"""
+        """Envia mensagem de texto via Evolution API com retry automático em falhas transitórias de socket/5xx."""
         url = f"{self.base_url}/message/sendText/{instance}"
         payload = {
             "number": self._format_number(remote_jid),
@@ -54,17 +55,26 @@ class EvolutionService:
                 "linkPreview": True
             }
         }
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            try:
-                res = await client.post(url, headers=self.get_headers(), json=payload)
-                if res.status_code >= 400:
-                    logger.error(f"Evolution sendText HTTP {res.status_code} ({instance} -> {remote_jid}): {res.text[:300]}")
-                    return False
-                res.raise_for_status()
-                return True
-            except Exception as e:
-                logger.error(f"Erro ao enviar mensagem de texto Evolution API ({instance} -> {remote_jid}): {e}")
-                return False
+        max_attempts = 2
+        async with httpx.AsyncClient(timeout=18.0) as client:
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    res = await client.post(url, headers=self.get_headers(), json=payload)
+                    if res.status_code < 400:
+                        return True
+                    logger.error(
+                        f"Evolution sendText HTTP {res.status_code} (tentativa {attempt}/{max_attempts}, {instance} -> {remote_jid}): {res.text[:300]}"
+                    )
+                    # Não insistir em 400/401/404 definitivos (ex.: número inválido), mas tentar novamente em 408/429/5xx
+                    if res.status_code < 500 and res.status_code not in (408, 429):
+                        return False
+                except Exception as e:
+                    logger.error(
+                        f"Erro ao enviar mensagem de texto Evolution API (tentativa {attempt}/{max_attempts}, {instance} -> {remote_jid}): {e}"
+                    )
+                if attempt < max_attempts:
+                    await asyncio.sleep(1.5)
+        return False
 
     async def send_image_message(self, instance: str, remote_jid: str, image_url: str, caption: str = "") -> bool:
         """Envia foto/imagem nativa do produto no WhatsApp via Evolution API"""
