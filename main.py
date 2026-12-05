@@ -4,6 +4,7 @@ import time
 import asyncio
 import traceback
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 import httpx
 from typing import Dict, Any, List
@@ -17,6 +18,7 @@ from services.vision_service import vision_service
 from services.audio_service import audio_service
 from services.agent_service import agent_service
 from services.tts_service import tts_service
+from services.watchdog_service import watchdog_service
 
 async def forward_webhook_to_n8n(body: Dict[str, Any]):
     webhooks = [url for url in [settings.N8N_FORWARD_WEBHOOK_URL, settings.N8N_SECONDARY_FORWARD_WEBHOOK_URL] if url]
@@ -41,10 +43,24 @@ logging.basicConfig(
 )
 logger = logging.getLogger("proia_agent_api")
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    watchdog_service.configure(
+        process_callback=process_whatsapp_message,
+        processed_cache=PROCESSED_MESSAGE_CACHE,
+    )
+    await watchdog_service.start()
+    try:
+        yield
+    finally:
+        await watchdog_service.stop()
+
+
 app = FastAPI(
     title="ProIA Delivery Agent API",
-    version="1.0.0",
-    description="Microservico de Agente Inteligente de Delivery integrado com OpenAI SDK, OpenRouter TTS, Supabase e Evolution API"
+    version="2.0.0",
+    description="Microservico de Agente Inteligente de Delivery com Motor Híbrido Push+Pull e Watchdog Anti-Zumbi",
+    lifespan=lifespan,
 )
 
 # 🔒 Estruturas de controle de concorrência, idempotência e anti-loop
@@ -134,7 +150,8 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "ProIA Delivery Agent API",
-        "evolution_url": settings.EVOLUTION_API_URL,
+        "version": "2.0-resilient-push-pull",
+        "evolution_url": evolution_service.base_url,
         "supabase_url": settings.SUPABASE_URL,
         "llm_provider": settings.LLM_PROVIDER,
         "model_name": settings.MODEL_NAME,
@@ -142,10 +159,19 @@ async def health_check():
         "second_fallback_model": settings.SECOND_FALLBACK_MODEL_NAME,
         "openrouter_key_status": masked_key,
         "openrouter_key_length": len(current_key),
-        "openrouter_key_valid_syntax": bool(current_key.startswith("sk-or-v1-") and " " not in current_key)
+        "openrouter_key_valid_syntax": bool(current_key.startswith("sk-or-v1-") and " " not in current_key),
+        "watchdog": watchdog_service.get_status_snapshot(),
     }
 
-async def process_whatsapp_message(body: Dict[str, Any]):
+
+@app.post("/admin/heal/{instance}")
+async def admin_heal_instance(instance: str):
+    """Aciona manualmente soft-restart do Baileys e reaplica blindagem do webhook sem deslogar o WhatsApp."""
+    res = await watchdog_service.heal_instance(instance, reason="endpoint_admin_heal", restart_socket=True)
+    return JSONResponse(status_code=200 if res.get("sucesso") else 500, content=res)
+
+
+async def process_whatsapp_message(body: Dict[str, Any], source: str = "webhook"):
     instance = ""
     remote_jid = ""
     empresa_id = None
@@ -218,6 +244,9 @@ async def process_whatsapp_message(body: Dict[str, Any]):
             instance = instance_raw.get("instanceName") or instance_raw.get("name") or ""
         else:
             instance = str(instance_raw)
+
+        if source == "webhook" and instance:
+            watchdog_service.mark_webhook_received(instance)
 
         apikey = body.get("apikey", "")
         if isinstance(apikey, dict):
@@ -397,6 +426,10 @@ async def process_whatsapp_message(body: Dict[str, Any]):
             if not base64_data:
                 base64_data = data.get("base64")
 
+            # Download de mídia sob demanda (permite operar com webhookBase64=false sem travar a Evolution API)
+            if not base64_data and message_type in ["imageMessage", "documentMessage", "audioMessage"]:
+                base64_data = await evolution_service.get_media_base64(instance, key)
+
             caption = (
                 message_obj.get("imageMessage", {}).get("caption") or
                 message_obj.get("documentMessage", {}).get("caption") or
@@ -549,7 +582,7 @@ async def whatsapp_webhook(request: Request, background_tasks: BackgroundTasks):
         # 1. Se for evento de mensagem (messages.upsert), disparar a IA de Vendas IMEDIATAMENTE sem fila bloqueante
         event = str(body.get("event") or "").lower().replace("_", ".")
         if event == "messages.upsert":
-            asyncio.create_task(process_whatsapp_message(body))
+            asyncio.create_task(process_whatsapp_message(body, source="webhook"))
 
         # 2. Repassar eventos do Evolution API para o n8n apenas se explicitamente habilitado
         if getattr(settings, "ENABLE_N8N_FORWARD", False) and settings.N8N_FORWARD_WEBHOOK_URL:

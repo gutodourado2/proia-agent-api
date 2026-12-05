@@ -328,4 +328,62 @@ class SupabaseService:
         await self.set_transbordo_humano(emp_id_numeric, p_telefone, True)
         return await self.rpc("registrar_transbordo", payload)
 
+    async def get_segredos(self, chaves: List[str]) -> Dict[str, str]:
+        """Lê segredos operacionais (ex.: evolution_api_key, evolution_webhook_url) da tabela sa_segredos."""
+        if not chaves:
+            return {}
+        in_list = ",".join(chaves)
+        url = f"{self.base_url}/rest/v1/sa_segredos?chave=in.({in_list})&select=chave,valor"
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            try:
+                res = await client.get(url, headers=self.headers)
+                if res.status_code == 200:
+                    rows = res.json()
+                    if isinstance(rows, list):
+                        return {
+                            str(r["chave"]).strip(): str(r["valor"]).strip()
+                            for r in rows
+                            if r.get("chave") and r.get("valor")
+                        }
+            except Exception as e:
+                logger.warning(f"Erro ao ler sa_segredos: {e}")
+        return {}
+
+    async def get_conexoes_ativas(self) -> List[Dict[str, Any]]:
+        """Retorna todas as instâncias WhatsApp marcadas como Conectado via RPC segura (funciona com anon ou service_role)."""
+        try:
+            rpc_rows = await self.rpc("agente_listar_conexoes_ativas", {})
+            if isinstance(rpc_rows, list) and len(rpc_rows) > 0:
+                return rpc_rows
+        except Exception as e:
+            logger.warning(f"Erro na RPC agente_listar_conexoes_ativas: {e}")
+
+        url = (
+            f"{self.base_url}/rest/v1/conexoes"
+            f"?conectado=eq.Conectado&select=id,nome_contato,contato,user_id,emp_id,conectado"
+        )
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            try:
+                res = await client.get(url, headers=self.headers)
+                if res.status_code == 200:
+                    rows = res.json()
+                    if isinstance(rows, list):
+                        return rows
+            except Exception as e:
+                logger.warning(f"Erro ao listar conexoes ativas via REST: {e}")
+        return []
+
+    async def update_conexao_status(self, nome_contato: str, conectado: str) -> bool:
+        """Sincroniza o status de conexão da instância na tabela conexoes."""
+        if not nome_contato:
+            return False
+        url = f"{self.base_url}/rest/v1/conexoes?nome_contato=eq.{nome_contato}"
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            try:
+                res = await client.patch(url, headers=self.headers, json={"conectado": conectado})
+                return res.status_code < 300
+            except Exception as e:
+                logger.warning(f"Erro ao atualizar status da conexao {nome_contato}: {e}")
+                return False
+
 supabase_service = SupabaseService()
