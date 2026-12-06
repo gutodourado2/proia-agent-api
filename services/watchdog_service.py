@@ -59,12 +59,12 @@ class WhatsAppWatchdogService:
         self.last_evolution_msg_at: Dict[str, float] = {}
         self.last_restart_at: Dict[str, float] = {}
         self.last_webhook_heal_at: Dict[str, float] = {}
+        self.consecutive_probe_failures: Dict[str, int] = {}
         self.instance_health: Dict[str, Dict[str, Any]] = {}
 
         self.rescued_messages_total: int = 0
         self.webhook_heals_total: int = 0
         self.zombie_restarts_total: int = 0
-        self._last_daily_maintenance_date: str = ""
 
     def configure(
         self,
@@ -318,6 +318,11 @@ class WhatsAppWatchdogService:
             await asyncio.sleep(180.0)
 
     async def _run_watchdog_cycle(self) -> None:
+        """
+        REGRA DE OURO: JAMAIS reiniciar ou tocar em instâncias saudáveis já conectadas!
+        - Só repara webhook se estiver desabilitado ou com URL incorreta (cooldown de 6h).
+        - Só executa soft-restart se a instância falhar em 3 probes ativos consecutivos (~9 min morta).
+        """
         await self.refresh_evolution_secrets()
         conexoes = await self._get_active_instances(force=True)
         if not conexoes:
@@ -325,89 +330,60 @@ class WhatsAppWatchdogService:
 
         now_ts = time.time()
         now_brt = datetime.now(BRT)
-        today_str = now_brt.strftime("%Y-%m-%d")
-        is_daily_maintenance_window = (
-            now_brt.hour == 4
-            and now_brt.minute < 20
-            and self._last_daily_maintenance_date != today_str
-        )
-        is_business_hours = 9 <= now_brt.hour <= 20
 
         for cx in conexoes:
             instance = str(cx.get("nome_contato") or "").strip()
             owner_phone = str(cx.get("contato") or "").strip()
-            if not instance:
+            if not instance or instance.endswith("-pending"):
                 continue
 
             state = await evolution_service.get_connection_state(instance)
             wh = await evolution_service.get_webhook_config(instance)
 
-            # 1. Verifica integridade da configuração do webhook (URL, enabled, 3 eventos, webhookBase64=False)
+            # 1. Verifica APENAS se o webhook foi desativado ou perdeu a URL (sem martelar settings/set em instâncias ativas!)
             wh_url = str((wh or {}).get("url") or "").strip()
             wh_enabled = bool((wh or {}).get("enabled"))
-            wh_base64 = bool((wh or {}).get("webhookBase64"))
-            wh_events = set((wh or {}).get("events") or [])
-            expected_events = set(SAFE_WEBHOOK_EVENTS)
+            last_heal = self.last_webhook_heal_at.get(instance, 0.0)
 
-            needs_wh_fix = (
-                not wh_enabled
-                or wh_url != evolution_service.webhook_url
-                or wh_base64 is True
-                or wh_events != expected_events
-            )
-            if needs_wh_fix:
+            needs_wh_fix = (wh is not None) and (not wh_enabled or (wh_url and wh_url != evolution_service.webhook_url))
+            if needs_wh_fix and (now_ts - last_heal) > 21600:
                 healed = await evolution_service.enforce_safe_webhook_and_settings(
                     instance, webhook_base64=False
                 )
+                self.last_webhook_heal_at[instance] = now_ts
                 if healed:
                     self.webhook_heals_total += 1
-                    self.last_webhook_heal_at[instance] = now_ts
-                    logger.info(f"[Watchdog] Webhook/settings otimizados em {instance} (webhookBase64=false).")
+                    logger.info(f"[Watchdog] Webhook reativado em {instance}.")
 
-            # 2. Manutenção preventiva diária às 04:00 BRT (zero impacto nos clientes)
-            if is_daily_maintenance_window and state == "open":
-                await self.heal_instance(instance, reason="manutencao_preventiva_04h", restart_socket=True)
-                continue
-
-            # 3. Probe ativo do socket Baileys quando reportado como 'open'
+            # 2. Probe ativo somente-leitura do socket Baileys quando reportado como 'open'
             probe_ok = False
             if state == "open":
                 probe_ok = await evolution_service.probe_live_socket(instance, owner_phone)
+                if probe_ok:
+                    self.consecutive_probe_failures[instance] = 0
+                else:
+                    self.consecutive_probe_failures[instance] = self.consecutive_probe_failures.get(instance, 0) + 1
+            else:
+                self.consecutive_probe_failures[instance] = 0
 
+            fail_streak = self.consecutive_probe_failures.get(instance, 0)
             last_rst = self.last_restart_at.get(instance, 0.0)
             last_evo_msg = self.last_evolution_msg_at.get(instance, 0.0)
-            silence_hours = (now_ts - last_evo_msg) / 3600.0 if last_evo_msg > 0 else 0.0
 
             self.instance_health[instance] = {
                 "state": state,
                 "socket_probe_ok": probe_ok,
+                "probe_fail_streak": fail_streak,
                 "webhook_ok": not needs_wh_fix,
                 "last_webhook_ago_s": round(now_ts - self.last_webhook_at[instance], 1) if instance in self.last_webhook_at else None,
                 "last_evo_msg_ago_s": round(now_ts - last_evo_msg, 1) if last_evo_msg > 0 else None,
                 "checked_at_brt": now_brt.strftime("%Y-%m-%d %H:%M:%S"),
             }
 
-            # 4. Cura automática de ZUMBI 1: state='open' mas probe ativo falhou (cooldown 20 min)
-            if state == "open" and not probe_ok and (now_ts - last_rst) > 1200:
-                await self.heal_instance(instance, reason="socket_zumbi_probe_falhou", restart_socket=True)
-                continue
-
-            # 5. Cura automática de ZUMBI 2: silêncio anômalo > 4h em horário comercial (cooldown 3h)
-            if (
-                state == "open"
-                and is_business_hours
-                and last_evo_msg > 0
-                and silence_hours >= 4.0
-                and (now_ts - last_rst) > 10800
-            ):
-                await self.heal_instance(
-                    instance,
-                    reason=f"silencio_anomalo_{silence_hours:.1f}h_horario_comercial",
-                    restart_socket=True,
-                )
-
-        if is_daily_maintenance_window:
-            self._last_daily_maintenance_date = today_str
+            # 3. Auto-cura SOMENTE se o socket falhar em 3 probes ativos consecutivos (~9 min morta) e cooldown de 1h
+            if state == "open" and fail_streak >= 3 and (now_ts - last_rst) > 3600:
+                self.consecutive_probe_failures[instance] = 0
+                await self.heal_instance(instance, reason=f"socket_zumbi_{fail_streak}_probes_falharam", restart_socket=True)
 
     def get_status_snapshot(self) -> Dict[str, Any]:
         return {
