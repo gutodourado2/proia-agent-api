@@ -1,7 +1,9 @@
 import asyncio
+import base64
 import logging
 import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 import httpx
 from config import settings
 
@@ -29,21 +31,38 @@ class EvolutionService:
         self.base_url = settings.EVOLUTION_API_URL.rstrip("/")
         self.api_key = settings.EVOLUTION_API_KEY
         self.global_api_key: Optional[str] = None
+        self.waha_base_url: str = ""
+        self.waha_api_key: str = ""
         self.webhook_url = "http://tljykctcs216vr0dfr111zg7.72.61.54.174.sslip.io/webhook/whatsapp"
         self._instance_tokens: Dict[str, str] = {}
+        self._instance_providers: Dict[str, str] = {}
         self._last_auto_restart: Dict[str, float] = {}
 
     def register_instance_token(self, instance: str, token: Optional[str]) -> None:
         if instance and token and str(token).strip():
             self._instance_tokens[instance.strip()] = str(token).strip()
 
+    def register_instance_provider(self, instance: str, provider: Optional[str]) -> None:
+        if instance and provider:
+            norm = str(provider).strip().lower()
+            if norm in ("evolution", "waha"):
+                self._instance_providers[instance.strip()] = norm
+
+    def get_instance_provider(self, instance: str) -> str:
+        return self._instance_providers.get((instance or "").strip(), "evolution")
+
+    def is_waha(self, instance: str) -> bool:
+        return self.get_instance_provider(instance) == "waha" and bool(self.waha_base_url)
+
     def refresh_runtime_config(
         self,
         api_url: Optional[str] = None,
         api_key: Optional[str] = None,
         webhook_url: Optional[str] = None,
+        waha_api_url: Optional[str] = None,
+        waha_api_key: Optional[str] = None,
     ) -> None:
-        """Atualiza credenciais globais da Evolution API em runtime (ex.: via sa_segredos)."""
+        """Atualiza credenciais globais Evolution e WAHA em runtime (ex.: via sa_segredos)."""
         if api_url and api_url.strip():
             self.base_url = api_url.strip().rstrip("/")
         if api_key and api_key.strip():
@@ -51,6 +70,10 @@ class EvolutionService:
             self.global_api_key = api_key.strip()
         if webhook_url and webhook_url.strip():
             self.webhook_url = webhook_url.strip()
+        if waha_api_url is not None and waha_api_url.strip():
+            self.waha_base_url = waha_api_url.strip().rstrip("/")
+        if waha_api_key is not None and waha_api_key.strip():
+            self.waha_api_key = waha_api_key.strip()
 
     def get_headers(self, instance: Optional[str] = None) -> dict:
         key = self.global_api_key or (self._instance_tokens.get(instance or "") if instance else None) or self.api_key
@@ -58,6 +81,12 @@ class EvolutionService:
             "apikey": key,
             "Content-Type": "application/json",
         }
+
+    def get_waha_headers(self) -> dict:
+        hdrs = {"Content-Type": "application/json"}
+        if self.waha_api_key:
+            hdrs["X-Api-Key"] = self.waha_api_key
+        return hdrs
 
     @staticmethod
     def _format_number(remote_jid: str) -> str:
@@ -68,8 +97,82 @@ class EvolutionService:
             return remote_jid
         return remote_jid.split("@")[0]
 
+    @staticmethod
+    def _format_waha_chat_id(remote_jid: str) -> str:
+        """Converte JID interno (@s.whatsapp.net / dígitos / @lid) para o formato chatId do WAHA (@c.us / @lid)."""
+        if not remote_jid:
+            return ""
+        jid = str(remote_jid).strip()
+        if jid.endswith("@lid") or jid.endswith("@c.us") or jid.endswith("@g.us"):
+            return jid
+        if jid.endswith("@s.whatsapp.net"):
+            return jid.replace("@s.whatsapp.net", "@c.us")
+        digits = "".join(ch for ch in jid if ch.isdigit())
+        return f"{digits}@c.us" if digits else jid
+
+    async def download_waha_media_base64(self, media_url: str) -> Optional[str]:
+        """Baixa mídia do WAHA (áudio, imagem, PDF) sob demanda e retorna em Base64."""
+        if not media_url:
+            return None
+        target_url = str(media_url).strip()
+        # Reescreve localhost/127.0.0.1 para a URL pública do WAHA se o container emitiu URL local
+        if self.waha_base_url and ("localhost" in target_url or "127.0.0.1" in target_url):
+            try:
+                parsed = urlparse(target_url)
+                target_url = f"{self.waha_base_url}{parsed.path}" + (f"?{parsed.query}" if parsed.query else "")
+            except Exception:
+                pass
+        hdrs = {"X-Api-Key": self.waha_api_key} if self.waha_api_key else {}
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            for attempt in range(1, 3):
+                try:
+                    res = await client.get(target_url, headers=hdrs)
+                    if res.status_code < 400 and res.content:
+                        return base64.b64encode(res.content).decode("utf-8")
+                    logger.warning(f"WAHA media download HTTP {res.status_code} (tentativa {attempt}/2): {target_url[:120]}")
+                except Exception as e:
+                    logger.warning(f"Erro ao baixar midia WAHA (tentativa {attempt}/2): {e}")
+                if attempt == 1:
+                    await asyncio.sleep(1.0)
+        return None
+
+    async def resolve_waha_lid(self, instance: str, lid_jid: str) -> Optional[str]:
+        """Tenta resolver um @lid para telefone real (@s.whatsapp.net) via endpoint de LIDs do WAHA."""
+        if not self.is_waha(instance) or not lid_jid or "@lid" not in lid_jid:
+            return None
+        lid_clean = lid_jid.split("@")[0]
+        url = f"{self.waha_base_url}/api/{instance}/lids/{lid_clean}"
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            try:
+                res = await client.get(url, headers=self.get_waha_headers())
+                if res.status_code < 400:
+                    data = res.json()
+                    pn = (data.get("pn") or data.get("phoneNumber") or "") if isinstance(data, dict) else ""
+                    digits = "".join(ch for ch in str(pn).split("@")[0] if ch.isdigit())
+                    if len(digits) >= 8:
+                        return f"{digits}@s.whatsapp.net"
+            except Exception as e:
+                logger.debug(f"WAHA resolve_waha_lid ignorado ({lid_jid}): {e}")
+        return None
+
     async def get_connection_state(self, instance: str) -> Optional[str]:
-        """Retorna o estado reportado pela Evolution API ('open', 'connecting', 'close') ou None em erro."""
+        """Retorna o estado reportado pelo provedor ('open', 'connecting', 'close') ou None em erro."""
+        if self.is_waha(instance):
+            url = f"{self.waha_base_url}/api/sessions/{instance}"
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                try:
+                    res = await client.get(url, headers=self.get_waha_headers())
+                    if res.status_code < 400:
+                        st = str((res.json() or {}).get("status") or "").upper()
+                        if st == "WORKING":
+                            return "open"
+                        if st in ("SCAN_QR_CODE", "STARTING"):
+                            return "connecting"
+                        return "close"
+                except Exception as e:
+                    logger.warning(f"Erro ao consultar status WAHA de {instance}: {e}")
+            return None
+
         url = f"{self.base_url}/instance/connectionState/{instance}"
         async with httpx.AsyncClient(timeout=8.0) as client:
             try:
@@ -87,12 +190,29 @@ class EvolutionService:
 
     async def probe_live_socket(self, instance: str, owner_phone: str) -> bool:
         """
-        Executa uma consulta IQ real no WhatsApp (whatsappNumbers) para confirmar se o socket
-        Baileys está realmente vivo e não em estado 'zumbi' (state='open' porém travado).
+        Executa uma consulta IQ real no WhatsApp para confirmar se o socket
+        está realmente vivo e não em estado 'zumbi'.
         """
         digits = "".join(ch for ch in str(owner_phone or "") if ch.isdigit())
         if len(digits) < 8:
             digits = "5577981070660"
+
+        if self.is_waha(instance):
+            url = f"{self.waha_base_url}/api/contacts/check-exists"
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                try:
+                    res = await client.get(
+                        url,
+                        headers=self.get_waha_headers(),
+                        params={"phone": digits, "session": instance},
+                    )
+                    if res.status_code < 400:
+                        data = res.json()
+                        return isinstance(data, dict) and ("numberExists" in data or "chatId" in data)
+                except Exception as e:
+                    logger.warning(f"Socket probe WAHA falhou em {instance}: {e}")
+            return False
+
         url = f"{self.base_url}/chat/whatsappNumbers/{instance}"
         async with httpx.AsyncClient(timeout=10.0) as client:
             try:
@@ -190,9 +310,23 @@ class EvolutionService:
 
     async def restart_instance(self, instance: str) -> bool:
         """
-        Reinicia suavemente o socket Baileys da instância SEM deslogar o WhatsApp
+        Reinicia suavemente a sessão SEM deslogar o WhatsApp
         (preserva a autenticação, zero necessidade de ler QR Code novamente).
         """
+        if self.is_waha(instance):
+            url = f"{self.waha_base_url}/api/sessions/{instance}/restart"
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                try:
+                    res = await client.post(url, headers=self.get_waha_headers())
+                    if res.status_code < 400:
+                        self._last_auto_restart[instance] = time.time()
+                        logger.info(f"Soft-restart WAHA executado com sucesso em {instance} (HTTP {res.status_code})")
+                        return True
+                    logger.error(f"Falha no soft-restart WAHA de {instance}: HTTP {res.status_code} - {res.text[:200]}")
+                except Exception as e:
+                    logger.error(f"Excecao no soft-restart WAHA de {instance}: {e}")
+            return False
+
         url = f"{self.base_url}/instance/restart/{instance}"
         async with httpx.AsyncClient(timeout=15.0) as client:
             try:
@@ -242,6 +376,21 @@ class EvolutionService:
 
     async def send_presence(self, instance: str, remote_jid: str, state: str = "composing") -> bool:
         """Envia indicador de 'digitando...' (composing) ou 'gravando áudio...' (recording) no WhatsApp"""
+        if self.is_waha(instance):
+            chat_id = self._format_waha_chat_id(remote_jid)
+            url = f"{self.waha_base_url}/api/startTyping"
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                try:
+                    res = await client.post(
+                        url,
+                        headers=self.get_waha_headers(),
+                        json={"session": instance, "chatId": chat_id},
+                    )
+                    return res.status_code < 300
+                except Exception as e:
+                    logger.warning(f"Falha ao enviar presenca WAHA: {e}")
+                    return False
+
         url = f"{self.base_url}/chat/sendPresence/{instance}"
         number = self._format_number(remote_jid)
         payload = {
@@ -260,9 +409,38 @@ class EvolutionService:
 
     async def send_text_message(self, instance: str, remote_jid: str, text: str) -> bool:
         """
-        Envia mensagem de texto via Evolution API com retry automático e auto-cura do socket Baileys
-        caso falhe por erro de rede/5xx (instância travada/zumbi).
+        Envia mensagem de texto via WAHA ou Evolution API com retry automático e auto-cura
+        caso falhe por erro de rede/5xx.
         """
+        if self.is_waha(instance):
+            chat_id = self._format_waha_chat_id(remote_jid)
+            url = f"{self.waha_base_url}/api/sendText"
+            payload = {"session": instance, "chatId": chat_id, "text": text}
+            async with httpx.AsyncClient(timeout=18.0) as client:
+                for attempt in range(1, 3):
+                    try:
+                        res = await client.post(url, headers=self.get_waha_headers(), json=payload)
+                        if res.status_code < 400:
+                            try:
+                                await client.post(
+                                    f"{self.waha_base_url}/api/stopTyping",
+                                    headers=self.get_waha_headers(),
+                                    json={"session": instance, "chatId": chat_id},
+                                )
+                            except Exception:
+                                pass
+                            return True
+                        logger.error(
+                            f"WAHA sendText HTTP {res.status_code} (tentativa {attempt}/2, {instance} -> {chat_id}): {res.text[:300]}"
+                        )
+                        if res.status_code < 500 and res.status_code not in (408, 429):
+                            return False
+                    except Exception as e:
+                        logger.error(f"Erro ao enviar texto WAHA (tentativa {attempt}/2, {instance} -> {chat_id}): {e}")
+                    if attempt == 1:
+                        await asyncio.sleep(1.5)
+            return False
+
         url = f"{self.base_url}/message/sendText/{instance}"
         payload = {
             "number": self._format_number(remote_jid),
@@ -315,7 +493,32 @@ class EvolutionService:
         return False
 
     async def send_image_message(self, instance: str, remote_jid: str, image_url: str, caption: str = "") -> bool:
-        """Envia foto/imagem nativa do produto no WhatsApp via Evolution API"""
+        """Envia foto/imagem nativa do produto no WhatsApp via WAHA ou Evolution API"""
+        if self.is_waha(instance):
+            chat_id = self._format_waha_chat_id(remote_jid)
+            url = f"{self.waha_base_url}/api/sendImage"
+            payload = {
+                "session": instance,
+                "chatId": chat_id,
+                "file": {
+                    "mimetype": "image/jpeg",
+                    "url": image_url,
+                    "filename": "produto.jpg",
+                },
+                "caption": caption,
+            }
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                try:
+                    res = await client.post(url, headers=self.get_waha_headers(), json=payload)
+                    if res.status_code < 300:
+                        logger.info(f"Foto enviada com sucesso via WAHA sendImage para {chat_id}")
+                        return True
+                    logger.warning(f"WAHA sendImage status {res.status_code}: {res.text[:200]}")
+                    return False
+                except Exception as e:
+                    logger.error(f"Erro ao enviar foto WAHA: {e}")
+                    return False
+
         url = f"{self.base_url}/message/sendMedia/{instance}"
         number = self._format_number(remote_jid)
         payload = {
@@ -339,11 +542,56 @@ class EvolutionService:
                 return False
 
     async def send_whatsapp_audio(self, instance: str, remote_jid: str, base64_audio: str) -> bool:
-        """Envia arquivo de áudio PTT/WhatsApp via Evolution API"""
+        """Envia arquivo de áudio PTT/WhatsApp via WAHA ou Evolution API"""
+        clean_b64 = base64_audio.split(",")[-1] if "," in base64_audio else base64_audio
+
+        if self.is_waha(instance):
+            chat_id = self._format_waha_chat_id(remote_jid)
+            mime = "audio/ogg; codecs=opus"
+            filename = "audio.ogg"
+            if "wav" in base64_audio[:40].lower():
+                mime = "audio/wav"
+                filename = "audio.wav"
+            elif "mp3" in base64_audio[:40].lower() or "mpeg" in base64_audio[:40].lower():
+                mime = "audio/mpeg"
+                filename = "audio.mp3"
+
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                try:
+                    res = await client.post(
+                        f"{self.waha_base_url}/api/sendVoice",
+                        headers=self.get_waha_headers(),
+                        json={
+                            "session": instance,
+                            "chatId": chat_id,
+                            "convert": True,
+                            "file": {"mimetype": mime, "data": clean_b64, "filename": filename},
+                        },
+                    )
+                    if res.status_code < 300:
+                        logger.info(f"Audio PTT enviado com sucesso via WAHA para {chat_id}")
+                        return True
+                    logger.warning(f"WAHA sendVoice status {res.status_code}: {res.text[:200]}")
+                except Exception as e:
+                    logger.warning(f"Erro no WAHA sendVoice: {e}")
+
+                try:
+                    res_f = await client.post(
+                        f"{self.waha_base_url}/api/sendFile",
+                        headers=self.get_waha_headers(),
+                        json={
+                            "session": instance,
+                            "chatId": chat_id,
+                            "file": {"mimetype": mime, "data": clean_b64, "filename": filename},
+                        },
+                    )
+                    return res_f.status_code < 300
+                except Exception as ex:
+                    logger.error(f"Erro no fallback WAHA sendFile: {ex}")
+                    return False
+
         url = f"{self.base_url}/message/sendWhatsAppAudio/{instance}"
         number = self._format_number(remote_jid)
-
-        clean_b64 = base64_audio.split(",")[-1] if "," in base64_audio else base64_audio
 
         payload = {
             "number": number,

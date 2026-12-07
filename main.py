@@ -150,8 +150,9 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "ProIA Delivery Agent API",
-        "version": "2.0-resilient-push-pull",
+        "version": "2.1-multi-provider-waha-evolution",
         "evolution_url": evolution_service.base_url,
+        "waha_url": evolution_service.waha_base_url or None,
         "supabase_url": settings.SUPABASE_URL,
         "llm_provider": settings.LLM_PROVIDER,
         "model_name": settings.MODEL_NAME,
@@ -190,7 +191,7 @@ async def process_whatsapp_message(body: Dict[str, Any], source: str = "webhook"
             remote_jid_alt = f"{remote_jid_alt}@s.whatsapp.net"
         if remote_jid.endswith("@lid") and remote_jid_alt and "@s.whatsapp.net" in remote_jid_alt:
             remote_jid = remote_jid_alt
-        if not remote_jid or "g.us" in remote_jid or "broadcast" in remote_jid:
+        if not remote_jid or "g.us" in remote_jid or "broadcast" in remote_jid or "status@broadcast" in remote_jid:
             return
 
         message_type = data.get("messageType", "conversation")
@@ -247,6 +248,12 @@ async def process_whatsapp_message(body: Dict[str, Any], source: str = "webhook"
 
         if source == "webhook" and instance:
             watchdog_service.mark_webhook_received(instance)
+
+        # Se veio do WAHA como @lid sem telefone alternativo, tenta resolver via API de LIDs do WAHA
+        if remote_jid.endswith("@lid") and instance and evolution_service.is_waha(instance):
+            resolved_jid = await evolution_service.resolve_waha_lid(instance, remote_jid)
+            if resolved_jid:
+                remote_jid = resolved_jid
 
         apikey = body.get("apikey", "")
         if isinstance(apikey, dict):
@@ -426,9 +433,13 @@ async def process_whatsapp_message(body: Dict[str, Any], source: str = "webhook"
             if not base64_data:
                 base64_data = data.get("base64")
 
-            # Download de mídia sob demanda (permite operar com webhookBase64=false sem travar a Evolution API)
+            # Download de mídia sob demanda (WAHA URL ou Evolution Base64)
             if not base64_data and message_type in ["imageMessage", "documentMessage", "audioMessage"]:
-                base64_data = await evolution_service.get_media_base64(instance, key)
+                waha_media_url = data.get("_waha_media_url")
+                if waha_media_url:
+                    base64_data = await evolution_service.download_waha_media_base64(waha_media_url)
+                else:
+                    base64_data = await evolution_service.get_media_base64(instance, key)
 
             caption = (
                 message_obj.get("imageMessage", {}).get("caption") or
@@ -574,13 +585,105 @@ async def process_whatsapp_message(body: Dict[str, Any], source: str = "webhook"
         except Exception as ex_critical:
             logger.error(f"Falha no handler de erro severo: {ex_critical}")
 
+def _normalize_waha_webhook_to_evolution_envelope(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Converte payload de webhook do WAHA (GOWS) para o envelope padrão messages.upsert do processador."""
+    session_name = str(body.get("session") or "").strip()
+    if session_name:
+        evolution_service.register_instance_provider(session_name, "waha")
+
+    payload = body.get("payload") or {}
+    raw_data = payload.get("_data") or {}
+    info = raw_data.get("Info") or {}
+
+    raw_from = str(payload.get("from") or payload.get("chatId") or "").strip()
+    if raw_from.endswith("@c.us"):
+        remote_jid = raw_from.replace("@c.us", "@s.whatsapp.net")
+    else:
+        remote_jid = raw_from
+
+    sender_alt = str(info.get("SenderAlt") or info.get("RecipientAlt") or "").strip()
+    if sender_alt.endswith("@c.us"):
+        sender_alt = sender_alt.replace("@c.us", "@s.whatsapp.net")
+
+    body_text = str(payload.get("body") or "").strip()
+    has_media = bool(payload.get("hasMedia"))
+    media_obj = payload.get("media") or {}
+    media_url = str(media_obj.get("url") or "").strip()
+    mimetype = str(media_obj.get("mimetype") or "").lower()
+    waha_type = str(payload.get("type") or "").lower()
+    loc_obj = payload.get("location")
+
+    message_type = "conversation"
+    message_obj: Dict[str, Any] = {}
+
+    if isinstance(loc_obj, dict) and (loc_obj.get("latitude") is not None or loc_obj.get("longitude") is not None):
+        message_type = "locationMessage"
+        message_obj = {
+            "locationMessage": {
+                "degreesLatitude": loc_obj.get("latitude"),
+                "degreesLongitude": loc_obj.get("longitude"),
+                "address": loc_obj.get("description") or loc_obj.get("name") or "",
+            }
+        }
+    elif has_media:
+        if "audio" in mimetype or waha_type in ("ptt", "audio"):
+            message_type = "audioMessage"
+            message_obj = {"audioMessage": {"mimetype": mimetype}}
+        elif "image" in mimetype or waha_type == "image":
+            message_type = "imageMessage"
+            message_obj = {"imageMessage": {"caption": body_text, "mimetype": mimetype}}
+        else:
+            message_type = "documentMessage"
+            message_obj = {"documentMessage": {"caption": body_text, "mimetype": mimetype}}
+    else:
+        message_type = "conversation"
+        message_obj = {"conversation": body_text}
+
+    push_name = (
+        info.get("PushName")
+        or payload.get("notifyName")
+        or (payload.get("_data") or {}).get("notifyName")
+        or "Cliente"
+    )
+    metadata = body.get("metadata") or {}
+    apikey = str(metadata.get("user_id") or "")
+
+    return {
+        "event": "messages.upsert",
+        "instance": session_name,
+        "apikey": apikey,
+        "data": {
+            "key": {
+                "id": str(payload.get("id") or ""),
+                "fromMe": bool(payload.get("fromMe")),
+                "remoteJid": remote_jid,
+                "remoteJidAlt": sender_alt,
+            },
+            "messageTimestamp": payload.get("timestamp") or time.time(),
+            "messageType": message_type,
+            "pushName": push_name,
+            "message": message_obj,
+            "caption": body_text if has_media else "",
+            "_waha_media_url": media_url,
+            "_provider": "waha",
+        },
+    }
+
+
 @app.post("/webhook/whatsapp")
 async def whatsapp_webhook(request: Request, background_tasks: BackgroundTasks):
     try:
         body = await request.json()
-        
-        # 1. Se for evento de mensagem (messages.upsert), disparar a IA de Vendas IMEDIATAMENTE sem fila bloqueante
-        event = str(body.get("event") or "").lower().replace("_", ".")
+        raw_event = str(body.get("event") or "").lower().strip()
+        event = raw_event.replace("_", ".")
+
+        # 1a. Webhook nativo WAHA (GOWS): event == "message"
+        if raw_event == "message" and body.get("session") and isinstance(body.get("payload"), dict):
+            normalized = _normalize_waha_webhook_to_evolution_envelope(body)
+            asyncio.create_task(process_whatsapp_message(normalized, source="webhook"))
+            return JSONResponse(status_code=200, content={"status": "received", "provider": "waha"})
+
+        # 1b. Webhook nativo Evolution API: event == "messages.upsert"
         if event == "messages.upsert":
             asyncio.create_task(process_whatsapp_message(body, source="webhook"))
 

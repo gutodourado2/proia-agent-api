@@ -83,18 +83,26 @@ class WhatsAppWatchdogService:
         if not force and (now_ts - self._secrets_last_refresh) < 1800:
             return
         segredos = await supabase_service.get_segredos(
-            ["evolution_api_url", "evolution_api_key", "evolution_webhook_url"]
+            [
+                "evolution_api_url",
+                "evolution_api_key",
+                "evolution_webhook_url",
+                "waha_api_url",
+                "waha_api_key",
+            ]
         )
         if segredos:
             evolution_service.refresh_runtime_config(
                 api_url=segredos.get("evolution_api_url"),
                 api_key=segredos.get("evolution_api_key"),
                 webhook_url=segredos.get("evolution_webhook_url"),
+                waha_api_url=segredos.get("waha_api_url"),
+                waha_api_key=segredos.get("waha_api_key"),
             )
             self._secrets_last_refresh = now_ts
             logger.info(
-                f"[Watchdog] Credenciais globais Evolution sincronizadas via sa_segredos "
-                f"(url={evolution_service.base_url}, webhook={evolution_service.webhook_url})"
+                f"[Watchdog] Credenciais globais sincronizadas via sa_segredos "
+                f"(evo={evolution_service.base_url}, waha={evolution_service.waha_base_url or 'N/A'}, webhook={evolution_service.webhook_url})"
             )
 
     async def _get_active_instances(self, force: bool = False) -> List[Dict[str, Any]]:
@@ -104,10 +112,9 @@ class WhatsAppWatchdogService:
         rows = await supabase_service.get_conexoes_ativas()
         if rows:
             for r in rows:
-                evolution_service.register_instance_token(
-                    str(r.get("nome_contato") or ""),
-                    str(r.get("user_id") or ""),
-                )
+                inst_name = str(r.get("nome_contato") or "")
+                evolution_service.register_instance_token(inst_name, str(r.get("user_id") or ""))
+                evolution_service.register_instance_provider(inst_name, str(r.get("provider") or "evolution"))
             self._conexoes_cache = rows
             self._conexoes_cache_ts = now_ts
         return self._conexoes_cache
@@ -205,7 +212,8 @@ class WhatsAppWatchdogService:
         for cx in conexoes:
             instance = str(cx.get("nome_contato") or "").strip()
             user_id = str(cx.get("user_id") or "").strip()
-            if not instance:
+            provider = str(cx.get("provider") or "evolution").strip().lower()
+            if not instance or provider == "waha":
                 continue
 
             records = await evolution_service.find_recent_messages(instance, limit=12)
@@ -334,18 +342,19 @@ class WhatsAppWatchdogService:
         for cx in conexoes:
             instance = str(cx.get("nome_contato") or "").strip()
             owner_phone = str(cx.get("contato") or "").strip()
+            provider = str(cx.get("provider") or "evolution").strip().lower()
             if not instance or instance.endswith("-pending"):
                 continue
 
             state = await evolution_service.get_connection_state(instance)
-            wh = await evolution_service.get_webhook_config(instance)
+            wh = None if provider == "waha" else await evolution_service.get_webhook_config(instance)
 
-            # 1. Verifica APENAS se o webhook foi desativado ou perdeu a URL (sem martelar settings/set em instâncias ativas!)
+            # 1. Verifica APENAS se o webhook da Evolution foi desativado ou perdeu a URL
             wh_url = str((wh or {}).get("url") or "").strip()
             wh_enabled = bool((wh or {}).get("enabled"))
             last_heal = self.last_webhook_heal_at.get(instance, 0.0)
 
-            needs_wh_fix = (wh is not None) and (not wh_enabled or (wh_url and wh_url != evolution_service.webhook_url))
+            needs_wh_fix = (provider != "waha") and (wh is not None) and (not wh_enabled or (wh_url and wh_url != evolution_service.webhook_url))
             if needs_wh_fix and (now_ts - last_heal) > 21600:
                 healed = await evolution_service.enforce_safe_webhook_and_settings(
                     instance, webhook_base64=False
@@ -355,7 +364,7 @@ class WhatsAppWatchdogService:
                     self.webhook_heals_total += 1
                     logger.info(f"[Watchdog] Webhook reativado em {instance}.")
 
-            # 2. Probe ativo somente-leitura do socket Baileys quando reportado como 'open'
+            # 2. Probe ativo somente-leitura do socket quando reportado como 'open'
             probe_ok = False
             if state == "open":
                 probe_ok = await evolution_service.probe_live_socket(instance, owner_phone)
@@ -371,6 +380,7 @@ class WhatsAppWatchdogService:
             last_evo_msg = self.last_evolution_msg_at.get(instance, 0.0)
 
             self.instance_health[instance] = {
+                "provider": provider,
                 "state": state,
                 "socket_probe_ok": probe_ok,
                 "probe_fail_streak": fail_streak,
