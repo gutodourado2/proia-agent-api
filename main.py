@@ -191,7 +191,7 @@ async def process_whatsapp_message(body: Dict[str, Any], source: str = "webhook"
             remote_jid_alt = f"{remote_jid_alt}@s.whatsapp.net"
         if remote_jid.endswith("@lid") and remote_jid_alt and "@s.whatsapp.net" in remote_jid_alt:
             remote_jid = remote_jid_alt
-        if not remote_jid or "g.us" in remote_jid or "broadcast" in remote_jid or "status@broadcast" in remote_jid:
+        if not remote_jid or "g.us" in remote_jid or "broadcast" in remote_jid or "newsletter" in remote_jid:
             return
 
         message_type = data.get("messageType", "conversation")
