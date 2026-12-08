@@ -309,11 +309,9 @@ class WhatsAppWatchdogService:
 
     async def _zombie_watchdog_loop(self) -> None:
         """
-        Watchdog Anti-Zumbi (a cada 3 minutos):
-        - Garante webhook enxuto (webhookBase64=false, 3 eventos, groupsIgnore=true)
-        - Sonda socket Baileys ativo (whatsappNumbers)
-        - Detecta silêncio anômalo em horário comercial e faz soft-restart sem deslogar
-        - Executa manutenção preventiva diária às 04:00 BRT
+        Watchdog 100% Passivo (a cada 10 minutos):
+        - Consulta APENAS estado local da Evolution (connectionState + webhook/find), ZERO tráfego artificial à Meta.
+        - Repara webhook apenas se estiver desabilitado ou com URL incorreta (cooldown 6h).
         """
         await asyncio.sleep(15.0)
         while self.running:
@@ -322,14 +320,15 @@ class WhatsAppWatchdogService:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                logger.error(f"[Watchdog] Erro no ciclo anti-zumbi: {e}")
-            await asyncio.sleep(180.0)
+                logger.error(f"[Watchdog] Erro no ciclo passivo: {e}")
+            await asyncio.sleep(600.0)
 
     async def _run_watchdog_cycle(self) -> None:
         """
-        REGRA DE OURO: JAMAIS reiniciar ou tocar em instâncias saudáveis já conectadas!
+        REGRA DE OURO (MODO 100% PASSIVO / ANTI-BAN):
+        - ZERO chamadas ativas à Meta (não chama whatsappNumbers nem check-exists).
+        - JAMAIS reinicia ou toca em instâncias saudáveis conectadas.
         - Só repara webhook se estiver desabilitado ou com URL incorreta (cooldown de 6h).
-        - Só executa soft-restart se a instância falhar em 3 probes ativos consecutivos (~9 min morta).
         """
         await self.refresh_evolution_secrets()
         conexoes = await self._get_active_instances(force=True)
@@ -341,7 +340,6 @@ class WhatsAppWatchdogService:
 
         for cx in conexoes:
             instance = str(cx.get("nome_contato") or "").strip()
-            owner_phone = str(cx.get("contato") or "").strip()
             provider = str(cx.get("provider") or "evolution").strip().lower()
             if not instance or instance.endswith("-pending"):
                 continue
@@ -349,7 +347,7 @@ class WhatsAppWatchdogService:
             state = await evolution_service.get_connection_state(instance)
             wh = None if provider == "waha" else await evolution_service.get_webhook_config(instance)
 
-            # 1. Verifica APENAS se o webhook da Evolution foi desativado ou perdeu a URL
+            # Verifica APENAS localmente se o webhook da Evolution foi desativado ou perdeu a URL
             wh_url = str((wh or {}).get("url") or "").strip()
             wh_enabled = bool((wh or {}).get("enabled"))
             last_heal = self.last_webhook_heal_at.get(instance, 0.0)
@@ -364,36 +362,17 @@ class WhatsAppWatchdogService:
                     self.webhook_heals_total += 1
                     logger.info(f"[Watchdog] Webhook reativado em {instance}.")
 
-            # 2. Probe ativo somente-leitura do socket quando reportado como 'open'
-            probe_ok = False
-            if state == "open":
-                probe_ok = await evolution_service.probe_live_socket(instance, owner_phone)
-                if probe_ok:
-                    self.consecutive_probe_failures[instance] = 0
-                else:
-                    self.consecutive_probe_failures[instance] = self.consecutive_probe_failures.get(instance, 0) + 1
-            else:
-                self.consecutive_probe_failures[instance] = 0
-
-            fail_streak = self.consecutive_probe_failures.get(instance, 0)
-            last_rst = self.last_restart_at.get(instance, 0.0)
             last_evo_msg = self.last_evolution_msg_at.get(instance, 0.0)
 
             self.instance_health[instance] = {
                 "provider": provider,
+                "mode": "passive_anti_ban",
                 "state": state,
-                "socket_probe_ok": probe_ok,
-                "probe_fail_streak": fail_streak,
                 "webhook_ok": not needs_wh_fix,
                 "last_webhook_ago_s": round(now_ts - self.last_webhook_at[instance], 1) if instance in self.last_webhook_at else None,
                 "last_evo_msg_ago_s": round(now_ts - last_evo_msg, 1) if last_evo_msg > 0 else None,
                 "checked_at_brt": now_brt.strftime("%Y-%m-%d %H:%M:%S"),
             }
-
-            # 3. Auto-cura SOMENTE se o socket falhar em 3 probes ativos consecutivos (~9 min morta) e cooldown de 1h
-            if state == "open" and fail_streak >= 3 and (now_ts - last_rst) > 3600:
-                self.consecutive_probe_failures[instance] = 0
-                await self.heal_instance(instance, reason=f"socket_zumbi_{fail_streak}_probes_falharam", restart_socket=True)
 
     def get_status_snapshot(self) -> Dict[str, Any]:
         return {
