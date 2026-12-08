@@ -1,6 +1,7 @@
 import re
 import json
 import time
+import random
 import asyncio
 import traceback
 import logging
@@ -126,6 +127,24 @@ def _extract_text_from_message_obj(message_obj: Dict[str, Any], caption: str = "
     return str(caption).strip() if caption else ""
 
 
+async def _humanize_reply_delay(instance: str, remote_jid: str, text: str, started_monotonic: float) -> None:
+    """
+    Aplica ritmo humano (Human Pacing) proporcional ao tamanho da resposta + variação aleatória,
+    mantendo o indicador 'digitando...' ativo para evitar padrão robótico instantâneo perante a Meta.
+    """
+    text_len = len(text or "")
+    base_target = 2.6 + min(text_len / 65.0, 4.2)
+    target_total = base_target + random.uniform(0.3, 1.4)
+    elapsed = time.monotonic() - started_monotonic
+    remaining = target_total - elapsed
+    if remaining > 0.35:
+        try:
+            await evolution_service.send_presence(instance, remote_jid, "composing")
+        except Exception:
+            pass
+        await asyncio.sleep(min(remaining, 7.5))
+
+
 async def _send_text_with_log(instance: str, remote_jid: str, text: str, context: str = "resposta_ia") -> bool:
     """Envia mensagem pela Evolution API e registra ERROR no Supabase se falhar."""
     sent = await evolution_service.send_text_message(instance, remote_jid, text)
@@ -173,6 +192,7 @@ async def admin_heal_instance(instance: str):
 
 
 async def process_whatsapp_message(body: Dict[str, Any], source: str = "webhook"):
+    msg_start_monotonic = time.monotonic()
     instance = ""
     remote_jid = ""
     empresa_id = None
@@ -476,6 +496,7 @@ async def process_whatsapp_message(body: Dict[str, Any], source: str = "webhook"
                     )
                     fallback_audio_msg = "Desculpe, não consegui entender o áudio com clareza. 😊 Você poderia digitar ou enviar outro áudio?"
                     await agent_service.save_message_to_history(session_id, "assistant", fallback_audio_msg)
+                    await _humanize_reply_delay(instance, remote_jid, fallback_audio_msg, msg_start_monotonic)
                     await _send_text_with_log(instance, remote_jid, fallback_audio_msg, context="fallback_audio")
                     return
 
@@ -497,6 +518,7 @@ async def process_whatsapp_message(body: Dict[str, Any], source: str = "webhook"
                     "Nome da Rua, Número da casa e Bairro. 😊"
                 )
                 await agent_service.save_message_to_history(session_id, "assistant", written_addr_msg)
+                await _humanize_reply_delay(instance, remote_jid, written_addr_msg, msg_start_monotonic)
                 await _send_text_with_log(instance, remote_jid, written_addr_msg, context="localizacao_gps")
                 return
 
@@ -561,8 +583,9 @@ async def process_whatsapp_message(body: Dict[str, Any], source: str = "webhook"
             clean_text = re.sub(r'https?://\S+\.(?:jpg|jpeg|png|webp)', '', clean_text)
             clean_text = re.sub(r'\n{3,}', '\n\n', clean_text).strip()
 
-            # 14. Enviar a resposta via Evolution API
+            # 14. Aplicar ritmo humano (Human Pacing) e enviar a resposta
             if clean_text:
+                await _humanize_reply_delay(instance, remote_jid, clean_text, msg_start_monotonic)
                 await _send_text_with_log(instance, remote_jid, clean_text, context="resposta_ia")
 
                 # Se a mensagem recebida foi áudio, sintetizar áudio TTS

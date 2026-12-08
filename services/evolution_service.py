@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import logging
+import random
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
@@ -452,7 +453,7 @@ class EvolutionService:
             "number": self._format_number(remote_jid),
             "text": text,
             "options": {
-                "delay": 1000,
+                "delay": random.randint(900, 1800),
                 "presence": "composing",
                 "linkPreview": True,
             },
