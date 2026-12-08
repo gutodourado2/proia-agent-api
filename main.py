@@ -462,6 +462,18 @@ async def process_whatsapp_message(body: Dict[str, Any], source: str = "webhook"
                     user_message_text = ""
 
                 if not user_message_text or not str(user_message_text).strip():
+                    await supabase_service.registrar_log(
+                        "WARN",
+                        f"Falha ao transcrever audio de {remote_jid} na instancia {instance}.",
+                        {
+                            "instance": instance,
+                            "remote_jid": remote_jid,
+                            "has_base64": bool(base64_data),
+                            "base64_len": len(base64_data) if base64_data else 0,
+                            "waha_media_url": data.get("_waha_media_url") or None,
+                            "audio_error": getattr(audio_service, "last_error", "")[:400],
+                        },
+                    )
                     fallback_audio_msg = "Desculpe, não consegui entender o áudio com clareza. 😊 Você poderia digitar ou enviar outro áudio?"
                     await agent_service.save_message_to_history(session_id, "assistant", fallback_audio_msg)
                     await _send_text_with_log(instance, remote_jid, fallback_audio_msg, context="fallback_audio")

@@ -114,26 +114,32 @@ class EvolutionService:
         """Baixa mídia do WAHA (áudio, imagem, PDF) sob demanda e retorna em Base64."""
         if not media_url:
             return None
-        target_url = str(media_url).strip()
-        # Reescreve localhost/127.0.0.1 para a URL pública do WAHA se o container emitiu URL local
-        if self.waha_base_url and ("localhost" in target_url or "127.0.0.1" in target_url):
+        raw_url = str(media_url).strip()
+        candidates = []
+        if self.waha_base_url:
             try:
-                parsed = urlparse(target_url)
-                target_url = f"{self.waha_base_url}{parsed.path}" + (f"?{parsed.query}" if parsed.query else "")
+                parsed = urlparse(raw_url)
+                if parsed.path:
+                    rebuilt = f"{self.waha_base_url}{parsed.path}" + (f"?{parsed.query}" if parsed.query else "")
+                    candidates.append(rebuilt)
             except Exception:
                 pass
+        if raw_url not in candidates:
+            candidates.append(raw_url)
+
         hdrs = {"X-Api-Key": self.waha_api_key} if self.waha_api_key else {}
-        async with httpx.AsyncClient(timeout=25.0) as client:
-            for attempt in range(1, 3):
-                try:
-                    res = await client.get(target_url, headers=hdrs)
-                    if res.status_code < 400 and res.content:
-                        return base64.b64encode(res.content).decode("utf-8")
-                    logger.warning(f"WAHA media download HTTP {res.status_code} (tentativa {attempt}/2): {target_url[:120]}")
-                except Exception as e:
-                    logger.warning(f"Erro ao baixar midia WAHA (tentativa {attempt}/2): {e}")
-                if attempt == 1:
-                    await asyncio.sleep(1.0)
+        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
+            for target_url in candidates:
+                for attempt in range(1, 3):
+                    try:
+                        res = await client.get(target_url, headers=hdrs)
+                        if res.status_code < 400 and res.content:
+                            return base64.b64encode(res.content).decode("utf-8")
+                        logger.warning(f"WAHA media download HTTP {res.status_code} (tentativa {attempt}/2): {target_url[:140]}")
+                    except Exception as e:
+                        logger.warning(f"Erro ao baixar midia WAHA ({target_url[:100]}, tentativa {attempt}/2): {e}")
+                    if attempt == 1:
+                        await asyncio.sleep(0.8)
         return None
 
     async def resolve_waha_lid(self, instance: str, lid_jid: str) -> Optional[str]:
