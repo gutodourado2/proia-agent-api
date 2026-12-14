@@ -1,4 +1,5 @@
 import re
+import hmac
 import json
 import time
 import random
@@ -67,10 +68,17 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "https://pedir.proia.com.br",
+        "https://gestao.proia.com.br",
+        "http://localhost:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5500",
+    ],
+    allow_origin_regex=r"^https://([a-z0-9-]+\.)?(proia\.com\.br|pages\.dev)$",
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Webchat-Secret", "X-Client-IP"],
 )
 
 # 🔒 Estruturas de controle de concorrência, idempotência e anti-loop
@@ -801,42 +809,103 @@ def _normalize_webchat_phone(raw_phone: str) -> str:
     return digits
 
 
+_WEBCHAT_SECRET_CACHE: Dict[str, Any] = {"val": "", "ts": 0.0}
+WEBCHAT_HOURLY_RATE_LIMIT: Dict[str, List[float]] = {}
+WEBCHAT_IP_MIN_LIMIT: Dict[str, List[float]] = {}
+WEBCHAT_IP_HOUR_LIMIT: Dict[str, List[float]] = {}
+
+async def _get_webchat_internal_secret() -> str:
+    now = time.time()
+    if _WEBCHAT_SECRET_CACHE["val"] and (now - _WEBCHAT_SECRET_CACHE["ts"]) < 300:
+        return str(_WEBCHAT_SECRET_CACHE["val"])
+    segredos = await supabase_service.get_segredos(["webchat_internal_secret"])
+    val = str(segredos.get("webchat_internal_secret") or "").strip()
+    if val:
+        _WEBCHAT_SECRET_CACHE["val"] = val
+        _WEBCHAT_SECRET_CACHE["ts"] = now
+    return val
+
+def _sanitize_untrusted_text(raw: str, max_len: int = 1000) -> str:
+    txt = str(raw or "").strip()[:max_len]
+    # Remove tentativas de injetar tags internas de contexto do sistema
+    txt = re.sub(r"\[CONTEXTO INTERNO[^\]]*\]", "", txt, flags=re.IGNORECASE)
+    return txt.strip()
+
+def _check_sliding_limit(store: Dict[str, List[float]], key: str, limit: int, window_sec: int, now_ts: float) -> bool:
+    hist = [t for t in store.get(key, []) if now_ts - t < window_sec]
+    if len(hist) >= limit:
+        store[key] = hist
+        return False
+    hist.append(now_ts)
+    store[key] = hist
+    # Limpeza periódica para evitar crescimento infinito de memória
+    if len(store) > 5000:
+        stale = [k for k, v in store.items() if not v or (now_ts - v[-1]) > window_sec]
+        for k in stale[:2000]:
+            store.pop(k, None)
+    return True
+
+
 @app.post("/api/webchat/message")
 async def webchat_send_message(request: Request):
     """
     Recebe mensagem do cliente no ProIA Chat Web (texto, áudio ou imagem/comprovante PIX),
     processa mídia 100% em memória (zero Storage/Base64 no banco), roda o mesmo Agente IA
     e grava a conversa em public.chat_mensagens (Supabase Realtime).
+    Protegido por X-Webchat-Secret, rate limit por IP/telefone e trava anti-fraude.
     """
     try:
+        # 0. Autenticação obrigatória da Edge Function (bloqueia chamadas diretas de robôs na VPS)
+        expected_secret = await _get_webchat_internal_secret()
+        provided_secret = str(request.headers.get("x-webchat-secret") or "").strip()
+        if expected_secret and not hmac.compare_digest(provided_secret, expected_secret):
+            logger.warning(f"[WebChat Security] Acesso direto bloqueado sem X-Webchat-Secret válido (IP={request.client.host if request.client else '?'})")
+            return JSONResponse(status_code=403, content={"sucesso": False, "erro": "Acesso não autorizado."})
+
         body = await request.json()
-        slug = str(body.get("slug") or "").strip().lower()
+
+        # Honeypot anti-bot
+        if str(body.get("website") or body.get("hp_field") or "").strip():
+            logger.warning("[WebChat Security] Bot bloqueado via honeypot.")
+            return JSONResponse(status_code=200, content={"sucesso": True, "modo": "humano", "reply": None})
+
+        slug = str(body.get("slug") or "").strip().lower()[:80]
         empresa_id_req = body.get("empresa_id")
         raw_phone = str(body.get("telefone") or "").strip()
-        nome_cliente = str(body.get("nome") or "Cliente").strip()[:80] or "Cliente"
-        texto = str(body.get("texto") or "").strip()
+        nome_cliente = _sanitize_untrusted_text(body.get("nome") or "Cliente", max_len=60) or "Cliente"
+        texto_raw = str(body.get("texto") or "").strip()
         audio_b64 = str(body.get("audio_base64") or "").strip()
         imagem_b64 = str(body.get("imagem_base64") or "").strip()
 
         phone_number = _normalize_webchat_phone(raw_phone)
-        if len(phone_number) < 10:
+        if len(phone_number) < 10 or len(phone_number) > 15:
             return JSONResponse(status_code=400, content={"sucesso": False, "erro": "Telefone inválido."})
 
-        if not texto and not audio_b64 and not imagem_b64:
+        if not texto_raw and not audio_b64 and not imagem_b64:
             return JSONResponse(status_code=400, content={"sucesso": False, "erro": "Envie texto, áudio ou imagem."})
 
-        # Proteção de memória/escala: limita mídia a ~2.5 MB em Base64
-        if len(audio_b64) > 3_500_000 or len(imagem_b64) > 3_500_000:
+        # Limites rígidos de payload (anti-drain de tokens e memória)
+        if len(texto_raw) > 1200:
+            return JSONResponse(status_code=413, content={"sucesso": False, "erro": "Mensagem muito longa. Resuma em até 1.000 caracteres."})
+        if len(audio_b64) > 2_200_000 or len(imagem_b64) > 2_500_000:
             return JSONResponse(status_code=413, content={"sucesso": False, "erro": "Arquivo muito grande. Envie um arquivo menor."})
 
-        # Rate-limit anti-flood por cliente (máx 12 msgs / 60s)
+        texto = _sanitize_untrusted_text(texto_raw, max_len=1000)
+
+        # Rate-limit duplo anti-robô e anti-drain de tokens (IP + Telefone, minuto + hora)
         now_ts = time.time()
+        client_ip = str(request.headers.get("x-client-ip") or (request.client.host if request.client else "unknown")).split(",")[0].strip()
         rl_key = f"{slug or empresa_id_req}:{phone_number}"
-        hist_rl = [t for t in WEBCHAT_RATE_LIMIT.get(rl_key, []) if now_ts - t < 60]
-        if len(hist_rl) >= 12:
+
+        if not _check_sliding_limit(WEBCHAT_RATE_LIMIT, rl_key, limit=8, window_sec=60, now_ts=now_ts):
             return JSONResponse(status_code=429, content={"sucesso": False, "erro": "Muitas mensagens seguidas. Aguarde alguns segundos."})
-        hist_rl.append(now_ts)
-        WEBCHAT_RATE_LIMIT[rl_key] = hist_rl
+        if not _check_sliding_limit(WEBCHAT_HOURLY_RATE_LIMIT, rl_key, limit=45, window_sec=3600, now_ts=now_ts):
+            return JSONResponse(status_code=429, content={"sucesso": False, "erro": "Limite de mensagens por hora atingido. Aguarde um pouco para continuar."})
+        if client_ip and client_ip != "unknown":
+            if not _check_sliding_limit(WEBCHAT_IP_MIN_LIMIT, client_ip, limit=20, window_sec=60, now_ts=now_ts):
+                return JSONResponse(status_code=429, content={"sucesso": False, "erro": "Muitas solicitações vindas desta rede. Aguarde um minuto."})
+            if not _check_sliding_limit(WEBCHAT_IP_HOUR_LIMIT, client_ip, limit=120, window_sec=3600, now_ts=now_ts):
+                return JSONResponse(status_code=429, content={"sucesso": False, "erro": "Limite temporário de solicitações atingido."})
 
         empresa_data = await supabase_service.get_empresa_by_slug_or_id(
             slug=slug,
@@ -999,6 +1068,16 @@ async def webchat_send_message(request: Request):
                             f"Nossa equipe está acompanhando seu atendimento por aqui e já vai te responder."
                         )
                     return await _send_auto_notice("transbordo_humano", msg_humano, cooldown_min=60, modo="humano")
+
+            # 3d. Trava Anti-Fraude de pedidos em massa (máx 4 pedidos em 2h pelo mesmo telefone)
+            recent_orders_count = await supabase_service.count_recent_orders_for_phone(empresa_id, phone_number, hours=2)
+            if recent_orders_count >= 4:
+                await supabase_service.set_transbordo_humano(empresa_id, phone_number, status=True)
+                msg_limite = (
+                    f"Notamos que você já fez {recent_orders_count} pedidos recentes, *{nome_cliente.split()[0]}*. "
+                    f"Por segurança, transferimos seu atendimento para nossa equipe humana continuar por aqui! 😊"
+                )
+                return await _send_auto_notice("limite_pedidos", msg_limite, cooldown_min=60, modo="humano")
 
             # 4. Injeta contexto de canal WebChat (nome já confirmado + não repetir perguntas já respondidas)
             webchat_ctx_prefix = ""

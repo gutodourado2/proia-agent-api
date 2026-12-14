@@ -519,4 +519,28 @@ class SupabaseService:
                 logger.warning(f"Erro em has_recent_webchat_message: {e}")
                 return False
 
+    async def count_recent_orders_for_phone(self, empresa_id: int, telefone: str, hours: int = 2) -> int:
+        """Conta quantos pedidos o telefone criou nas últimas N horas (trava anti-fraude contra robôs)."""
+        tel_limpo = re.sub(r'\D', '', str(telefone or ''))
+        last8 = tel_limpo[-8:] if len(tel_limpo) >= 8 else tel_limpo
+        if not last8:
+            return 0
+        cutoff_iso = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        url = (
+            f"{self.base_url}/rest/v1/pedidos"
+            f"?empresa_id=eq.{int(empresa_id)}"
+            f"&telefone_cliente=ilike.*{last8}"
+            f"&created_at=gte.{cutoff_iso}"
+            f"&select=id"
+            f"&limit=10"
+        )
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            try:
+                res = await client.get(url, headers=self.headers)
+                if res.status_code == 200 and isinstance(res.json(), list):
+                    return len(res.json())
+            except Exception as e:
+                logger.warning(f"Erro em count_recent_orders_for_phone: {e}")
+        return 0
+
 supabase_service = SupabaseService()
