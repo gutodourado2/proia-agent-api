@@ -928,14 +928,26 @@ async def webchat_send_message(request: Request):
                 else:
                     return JSONResponse(status_code=200, content={"sucesso": True, "modo": "humano", "reply": None})
 
-            # 4. Executa o mesmo Agente Inteligente com cascata de modelos
+            # 4. Injeta contexto de canal WebChat (nome já confirmado + não repetir perguntas já respondidas)
+            webchat_ctx_prefix = ""
+            if nome_cliente and nome_cliente.lower() != "cliente":
+                webchat_ctx_prefix = (
+                    f"[CONTEXTO INTERNO WEBCHAT: Nome do cliente JÁ CONFIRMADO no cadastro inicial = '{nome_cliente}'. "
+                    f"NUNCA pergunte o nome do cliente novamente! "
+                    f"ATENÇÃO: Se o cliente já informou forma de pagamento (ex: PIX, cartão, dinheiro), entrega/retirada, "
+                    f"endereço ou acompanhamentos nesta mensagem ou no histórico anterior, NUNCA repita essas perguntas — "
+                    f"apenas confirme os dados já recebidos e avance direto para o fechamento.]\n"
+                )
+            agent_input_text = f"{webchat_ctx_prefix}{user_message_text}"
+
+            # Executa o mesmo Agente Inteligente com cascata de modelos
             try:
                 reply_text = await agent_service.run_agent(
                     empresa_data=empresa_data,
                     empresa_rows=empresa_data,
                     contact_name=nome_cliente,
                     remote_jid=remote_jid,
-                    user_message=user_message_text,
+                    user_message=agent_input_text,
                     instance="webchat",
                     model_override=settings.MODEL_NAME,
                     save_user_message=True,
@@ -948,7 +960,7 @@ async def webchat_send_message(request: Request):
                         empresa_rows=empresa_data,
                         contact_name=nome_cliente,
                         remote_jid=remote_jid,
-                        user_message=user_message_text,
+                        user_message=agent_input_text,
                         instance="webchat",
                         model_override=settings.FALLBACK_MODEL_NAME,
                         save_user_message=False,
@@ -960,7 +972,7 @@ async def webchat_send_message(request: Request):
                         empresa_rows=empresa_data,
                         contact_name=nome_cliente,
                         remote_jid=remote_jid,
-                        user_message=user_message_text,
+                        user_message=agent_input_text,
                         instance="webchat",
                         model_override=settings.SECOND_FALLBACK_MODEL_NAME,
                         save_user_message=False,
@@ -975,6 +987,15 @@ async def webchat_send_message(request: Request):
             chave_pix = str(empresa_data.get("chave_pix") or "").strip()
             if chave_pix and "pix" in clean_text.lower():
                 extra_payload["pix_key"] = chave_pix
+
+            # 6. Se cliente enviou ÁUDIO, gera resposta TTS em memória (0 bytes no banco/Storage!)
+            reply_audio_base64 = None
+            if msg_tipo == "audio" and clean_text:
+                try:
+                    voz_agente = empresa_data.get("voz_agente", "feminina")
+                    reply_audio_base64 = await tts_service.synthesize_speech(clean_text, voz=voz_agente)
+                except Exception as e_tts:
+                    logger.warning(f"[WebChat] Falha ao sintetizar TTS: {e_tts}")
 
             saved_reply = None
             if clean_text:
@@ -999,6 +1020,7 @@ async def webchat_send_message(request: Request):
                 "sucesso": True,
                 "modo": "ia",
                 "reply": clean_text,
+                "reply_audio_base64": reply_audio_base64,
                 "transcription": transcription,
                 "message": saved_reply,
                 "payload_json": extra_payload,
