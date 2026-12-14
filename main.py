@@ -10,6 +10,7 @@ from datetime import datetime, timezone, timedelta
 import httpx
 from typing import Dict, Any, List
 from fastapi import FastAPI, BackgroundTasks, Request, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from config import settings
@@ -59,9 +60,17 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="ProIA Delivery Agent API",
-    version="2.0.0",
-    description="Microservico de Agente Inteligente de Delivery com Motor Híbrido Push+Pull e Watchdog Anti-Zumbi",
+    version="2.2.0",
+    description="Microservico de Agente Inteligente de Delivery (WhatsApp + ProIA WebChat em Tempo Real)",
     lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 # 🔒 Estruturas de controle de concorrência, idempotência e anti-loop
@@ -757,12 +766,247 @@ async def status_pedido_webhook(request: Request):
 
         msg = STATUS_MENSAGENS.get(status)
         if msg:
-            await evolution_service.send_text_message(instance, remote_jid, msg)
+            emp_id_rec = record.get("empresa_id")
+            if emp_id_rec and telefone:
+                clean_tel = "".join(ch for ch in str(telefone) if ch.isdigit())
+                if clean_tel:
+                    await supabase_service.save_webchat_message(
+                        empresa_id=int(emp_id_rec),
+                        telefone=clean_tel,
+                        role="system",
+                        conteudo=msg,
+                        tipo="order_status",
+                        payload_json={"pedido_id": pedido_id, "status": status},
+                        lida=False,
+                    )
+            if record.get("origem_canal") != "webchat":
+                await evolution_service.send_text_message(instance, remote_jid, msg)
 
         return JSONResponse(status_code=200, content={"sucesso": True, "status": status})
     except Exception as e:
         logger.error(f"Erro ao processar webhook status-pedido: {e}")
         return JSONResponse(status_code=500, content={"erro": str(e)})
+
+
+# =============================================================================
+# PROIA WEBCHAT — Canal Proprietário em Tempo Real (Zero Dependência WhatsApp)
+# =============================================================================
+WEBCHAT_RATE_LIMIT: Dict[str, List[float]] = {}
+
+
+def _normalize_webchat_phone(raw_phone: str) -> str:
+    digits = "".join(ch for ch in str(raw_phone or "") if ch.isdigit())
+    if len(digits) in (10, 11) and not digits.startswith("55"):
+        digits = "55" + digits
+    return digits
+
+
+@app.post("/api/webchat/message")
+async def webchat_send_message(request: Request):
+    """
+    Recebe mensagem do cliente no ProIA Chat Web (texto, áudio ou imagem/comprovante PIX),
+    processa mídia 100% em memória (zero Storage/Base64 no banco), roda o mesmo Agente IA
+    e grava a conversa em public.chat_mensagens (Supabase Realtime).
+    """
+    try:
+        body = await request.json()
+        slug = str(body.get("slug") or "").strip().lower()
+        empresa_id_req = body.get("empresa_id")
+        raw_phone = str(body.get("telefone") or "").strip()
+        nome_cliente = str(body.get("nome") or "Cliente").strip()[:80] or "Cliente"
+        texto = str(body.get("texto") or "").strip()
+        audio_b64 = str(body.get("audio_base64") or "").strip()
+        imagem_b64 = str(body.get("imagem_base64") or "").strip()
+
+        phone_number = _normalize_webchat_phone(raw_phone)
+        if len(phone_number) < 10:
+            return JSONResponse(status_code=400, content={"sucesso": False, "erro": "Telefone inválido."})
+
+        if not texto and not audio_b64 and not imagem_b64:
+            return JSONResponse(status_code=400, content={"sucesso": False, "erro": "Envie texto, áudio ou imagem."})
+
+        # Proteção de memória/escala: limita mídia a ~2.5 MB em Base64
+        if len(audio_b64) > 3_500_000 or len(imagem_b64) > 3_500_000:
+            return JSONResponse(status_code=413, content={"sucesso": False, "erro": "Arquivo muito grande. Envie um arquivo menor."})
+
+        # Rate-limit anti-flood por cliente (máx 12 msgs / 60s)
+        now_ts = time.time()
+        rl_key = f"{slug or empresa_id_req}:{phone_number}"
+        hist_rl = [t for t in WEBCHAT_RATE_LIMIT.get(rl_key, []) if now_ts - t < 60]
+        if len(hist_rl) >= 12:
+            return JSONResponse(status_code=429, content={"sucesso": False, "erro": "Muitas mensagens seguidas. Aguarde alguns segundos."})
+        hist_rl.append(now_ts)
+        WEBCHAT_RATE_LIMIT[rl_key] = hist_rl
+
+        empresa_data = await supabase_service.get_empresa_by_slug_or_id(
+            slug=slug,
+            empresa_id=int(empresa_id_req) if empresa_id_req else None,
+        )
+        if not empresa_data:
+            return JSONResponse(status_code=404, content={"sucesso": False, "erro": "Loja não encontrada."})
+
+        empresa_id = int(empresa_data["id"])
+        session_id = f"{empresa_id}_{phone_number}"
+        remote_jid = f"{phone_number}@s.whatsapp.net"
+
+        async with get_session_lock(session_id):
+            user_message_text = texto
+            msg_tipo = "text"
+            transcription = None
+
+            # 1. Processa áudio ou imagem 100% em memória e descarta o arquivo bruto imediatamente
+            if audio_b64:
+                msg_tipo = "audio"
+                transcription = await audio_service.transcribe_audio(audio_b64)
+                audio_b64 = ""  # Libera memória imediatamente
+                if transcription and transcription.strip():
+                    user_message_text = transcription.strip()
+                else:
+                    fallback_audio = "Desculpe, não consegui entender o áudio com clareza. 😊 Pode digitar ou gravar novamente?"
+                    await supabase_service.save_webchat_message(empresa_id, phone_number, "user", "[Áudio não compreendido]", tipo="audio")
+                    saved_fb = await supabase_service.save_webchat_message(empresa_id, phone_number, "assistant", fallback_audio, tipo="text")
+                    await supabase_service.touch_webchat_cliente(empresa_id, phone_number, nome_cliente, fallback_audio, increment_unread=True)
+                    return JSONResponse(status_code=200, content={
+                        "sucesso": True,
+                        "modo": "ia",
+                        "reply": fallback_audio,
+                        "message": saved_fb,
+                    })
+            elif imagem_b64:
+                msg_tipo = "image"
+                clean_img_b64 = imagem_b64.split(",", 1)[1] if "," in imagem_b64 else imagem_b64
+                user_message_text = await vision_service.analyze_image_or_receipt(clean_img_b64, texto, "imageMessage")
+                imagem_b64 = ""  # Libera memória imediatamente
+
+            # 2. Grava mensagem do cliente em chat_mensagens (somente texto leve!)
+            display_user_text = (
+                f"🎙️ {user_message_text}" if msg_tipo == "audio"
+                else (f"📎 {texto or 'Imagem/Comprovante enviado'}" if msg_tipo == "image" else user_message_text)
+            )
+            await supabase_service.save_webchat_message(
+                empresa_id=empresa_id,
+                telefone=phone_number,
+                role="user",
+                conteudo=display_user_text,
+                tipo=msg_tipo,
+                payload_json={"transcricao": transcription} if transcription else {},
+                lida=False,
+            )
+            await supabase_service.touch_webchat_cliente(
+                empresa_id=empresa_id,
+                telefone=phone_number,
+                nome=nome_cliente,
+                ultima_mensagem=display_user_text,
+                increment_unread=True,
+            )
+
+            # 3. Checa pausa global da loja ou transbordo humano ativo
+            if empresa_data.get("agente_desabilitado"):
+                return JSONResponse(status_code=200, content={"sucesso": True, "modo": "humano", "reply": None})
+
+            cliente_db = await supabase_service.get_cliente_whatsapp(empresa_id, phone_number)
+            if cliente_db and cliente_db.get("transbordo_humano"):
+                pausa_ate_str = cliente_db.get("pausa_ia_ate")
+                transbordo_at_str = cliente_db.get("transbordo_at")
+                is_expired = False
+                now_utc = datetime.now(timezone.utc)
+                if pausa_ate_str:
+                    try:
+                        if now_utc > datetime.fromisoformat(pausa_ate_str.replace("Z", "+00:00")):
+                            is_expired = True
+                    except Exception:
+                        pass
+                elif transbordo_at_str:
+                    try:
+                        if now_utc - datetime.fromisoformat(transbordo_at_str.replace("Z", "+00:00")) > timedelta(hours=1):
+                            is_expired = True
+                    except Exception:
+                        pass
+
+                if is_expired:
+                    await supabase_service.set_transbordo_humano(empresa_id, phone_number, status=False)
+                else:
+                    return JSONResponse(status_code=200, content={"sucesso": True, "modo": "humano", "reply": None})
+
+            # 4. Executa o mesmo Agente Inteligente com cascata de modelos
+            try:
+                reply_text = await agent_service.run_agent(
+                    empresa_data=empresa_data,
+                    empresa_rows=empresa_data,
+                    contact_name=nome_cliente,
+                    remote_jid=remote_jid,
+                    user_message=user_message_text,
+                    instance="webchat",
+                    model_override=settings.MODEL_NAME,
+                    save_user_message=True,
+                )
+            except Exception as e1:
+                logger.warning(f"[WebChat] Modelo principal falhou ({e1}), usando fallback...")
+                try:
+                    reply_text = await agent_service.run_agent(
+                        empresa_data=empresa_data,
+                        empresa_rows=empresa_data,
+                        contact_name=nome_cliente,
+                        remote_jid=remote_jid,
+                        user_message=user_message_text,
+                        instance="webchat",
+                        model_override=settings.FALLBACK_MODEL_NAME,
+                        save_user_message=False,
+                    )
+                except Exception as e2:
+                    logger.error(f"[WebChat] Fallback falhou ({e2}), usando emergência...")
+                    reply_text = await agent_service.run_agent(
+                        empresa_data=empresa_data,
+                        empresa_rows=empresa_data,
+                        contact_name=nome_cliente,
+                        remote_jid=remote_jid,
+                        user_message=user_message_text,
+                        instance="webchat",
+                        model_override=settings.SECOND_FALLBACK_MODEL_NAME,
+                        save_user_message=False,
+                    )
+
+            clean_text = re.sub(r'!\[.*?\]\([^\)]+\)', '', reply_text or '')
+            clean_text = re.sub(r'https?://\S+\.(?:jpg|jpeg|png|webp)', '', clean_text)
+            clean_text = re.sub(r'\n{3,}', '\n\n', clean_text).strip()
+
+            # 5. Enriquece balão com PIX Copia-e-Cola clicável quando a IA mencionar PIX e a loja tiver chave_pix
+            extra_payload: Dict[str, Any] = {}
+            chave_pix = str(empresa_data.get("chave_pix") or "").strip()
+            if chave_pix and "pix" in clean_text.lower():
+                extra_payload["pix_key"] = chave_pix
+
+            saved_reply = None
+            if clean_text:
+                saved_reply = await supabase_service.save_webchat_message(
+                    empresa_id=empresa_id,
+                    telefone=phone_number,
+                    role="assistant",
+                    conteudo=clean_text,
+                    tipo="text",
+                    payload_json=extra_payload,
+                    lida=True,
+                )
+                await supabase_service.touch_webchat_cliente(
+                    empresa_id=empresa_id,
+                    telefone=phone_number,
+                    nome=nome_cliente,
+                    ultima_mensagem=clean_text,
+                    increment_unread=False,
+                )
+
+            return JSONResponse(status_code=200, content={
+                "sucesso": True,
+                "modo": "ia",
+                "reply": clean_text,
+                "transcription": transcription,
+                "message": saved_reply,
+                "payload_json": extra_payload,
+            })
+
+    except Exception as e:
+        logger.error(f"[WebChat] Erro em /api/webchat/message: {e}", exc_info=True)
+        return JSONResponse(status_code=500, content={"sucesso": False, "erro": "Erro momentâneo ao processar sua mensagem. Tente novamente."})
 
 if __name__ == "__main__":
     import uvicorn

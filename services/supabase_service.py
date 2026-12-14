@@ -386,4 +386,90 @@ class SupabaseService:
                 logger.warning(f"Erro ao atualizar status da conexao {nome_contato}: {e}")
                 return False
 
+    async def get_empresa_by_slug_or_id(self, slug: str = "", empresa_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """Resolve a loja pelo ID numérico ou slug público para o ProIA Chat Web."""
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            try:
+                if empresa_id:
+                    url = f"{self.base_url}/rest/v1/empresa?id=eq.{int(empresa_id)}&limit=1"
+                elif slug:
+                    clean_slug = str(slug).strip().lower()
+                    url = f"{self.base_url}/rest/v1/empresa?slug=eq.{clean_slug}&limit=1"
+                else:
+                    return None
+                res = await client.get(url, headers=self.headers)
+                if res.status_code == 200:
+                    data = res.json()
+                    if isinstance(data, list) and data:
+                        return data[0]
+            except Exception as e:
+                logger.error(f"Erro ao buscar empresa webchat ({slug or empresa_id}): {e}")
+        return None
+
+    async def save_webchat_message(
+        self,
+        empresa_id: int,
+        telefone: str,
+        role: str,
+        conteudo: str,
+        tipo: str = "text",
+        payload_json: Optional[Dict[str, Any]] = None,
+        lida: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Grava mensagem leve (somente texto/JSON, zero Base64) em public.chat_mensagens."""
+        url = f"{self.base_url}/rest/v1/chat_mensagens"
+        headers = {**self.headers, "Prefer": "return=representation"}
+        payload = {
+            "empresa_id": int(empresa_id),
+            "telefone": str(telefone).strip(),
+            "role": role,
+            "conteudo": str(conteudo or "").strip(),
+            "tipo": tipo or "text",
+            "payload_json": payload_json or {},
+            "lida": bool(lida),
+        }
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            try:
+                res = await client.post(url, headers=headers, json=payload)
+                if res.status_code < 300:
+                    rows = res.json()
+                    return rows[0] if isinstance(rows, list) and rows else None
+                logger.warning(f"save_webchat_message HTTP {res.status_code}: {res.text[:200]}")
+            except Exception as e:
+                logger.error(f"Erro em save_webchat_message: {e}")
+        return None
+
+    async def touch_webchat_cliente(
+        self,
+        empresa_id: int,
+        telefone: str,
+        nome: str,
+        ultima_mensagem: str,
+        increment_unread: bool = False,
+    ) -> None:
+        """Garante cadastro do cliente em clientes_whatsapp e atualiza prévia/não lidas do Inbox."""
+        phone = str(telefone).strip()
+        if not phone:
+            return
+        await self.registrar_cliente_se_nao_existir(empresa_id, phone, nome or "Cliente")
+        existing = await self.get_cliente_whatsapp(empresa_id, phone)
+        current_unread = int((existing or {}).get("nao_lidas") or 0)
+        new_unread = (current_unread + 1) if increment_unread else current_unread
+
+        patch_payload: Dict[str, Any] = {
+            "ultimo_contato_at": datetime.now(timezone.utc).isoformat(),
+            "ultima_mensagem": str(ultima_mensagem or "")[:180],
+            "nao_lidas": new_unread,
+            "canal_origem": "webchat",
+        }
+        if nome and nome.strip() and nome.strip().lower() != "cliente":
+            patch_payload["nome"] = nome.strip()
+
+        url = f"{self.base_url}/rest/v1/clientes_whatsapp?empresa_id=eq.{int(empresa_id)}&telefone=eq.{phone}"
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            try:
+                await client.patch(url, headers=self.headers, json=patch_payload)
+            except Exception as e:
+                logger.warning(f"Erro ao atualizar clientes_whatsapp webchat: {e}")
+
 supabase_service = SupabaseService()
