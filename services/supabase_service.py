@@ -472,4 +472,51 @@ class SupabaseService:
             except Exception as e:
                 logger.warning(f"Erro ao atualizar clientes_whatsapp webchat: {e}")
 
+    async def has_recent_webchat_message(
+        self,
+        empresa_id: int,
+        telefone: str,
+        role: Optional[str] = None,
+        tipo: Optional[str] = None,
+        reason: Optional[str] = None,
+        minutes: int = 30,
+    ) -> bool:
+        """Verifica se já existe mensagem recente no chat (usado para cooldown anti-spam e detecção de humano ativo)."""
+        tel_limpo = re.sub(r'\D', '', str(telefone or ''))
+        last8 = tel_limpo[-8:] if len(tel_limpo) >= 8 else tel_limpo
+        if not last8:
+            return False
+
+        cutoff_iso = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        url = (
+            f"{self.base_url}/rest/v1/chat_mensagens"
+            f"?empresa_id=eq.{int(empresa_id)}"
+            f"&telefone=ilike.*{last8}"
+            f"&created_at=gte.{cutoff_iso}"
+            f"&select=id,role,tipo,payload_json"
+            f"&order=id.desc&limit=5"
+        )
+        if role:
+            url += f"&role=eq.{role}"
+        if tipo:
+            url += f"&tipo=eq.{tipo}"
+
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            try:
+                res = await client.get(url, headers=self.headers)
+                if res.status_code != 200:
+                    return False
+                rows = res.json()
+                if not isinstance(rows, list) or not rows:
+                    return False
+                if reason:
+                    return any(
+                        isinstance(r.get("payload_json"), dict) and r["payload_json"].get("reason") == reason
+                        for r in rows
+                    )
+                return True
+            except Exception as e:
+                logger.warning(f"Erro em has_recent_webchat_message: {e}")
+                return False
+
 supabase_service = SupabaseService()

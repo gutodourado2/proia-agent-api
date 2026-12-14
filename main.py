@@ -900,10 +900,67 @@ async def webchat_send_message(request: Request):
                 increment_unread=True,
             )
 
-            # 3. Checa pausa global da loja ou transbordo humano ativo
-            if empresa_data.get("agente_desabilitado"):
-                return JSONResponse(status_code=200, content={"sucesso": True, "modo": "humano", "reply": None})
+            # 3. Portão de Disponibilidade (0 tokens de IA, com cooldown anti-spam)
+            nome_loja = str(empresa_data.get("nome_empresa") or "nossa loja").strip()
 
+            async def _send_auto_notice(reason: str, texto_aviso: str, cooldown_min: int, modo: str):
+                already_sent = await supabase_service.has_recent_webchat_message(
+                    empresa_id=empresa_id,
+                    telefone=phone_number,
+                    tipo="auto_notice",
+                    reason=reason,
+                    minutes=cooldown_min,
+                )
+                if already_sent:
+                    return JSONResponse(status_code=200, content={"sucesso": True, "modo": modo, "reply": None})
+
+                saved_notice = await supabase_service.save_webchat_message(
+                    empresa_id=empresa_id,
+                    telefone=phone_number,
+                    role="assistant",
+                    conteudo=texto_aviso,
+                    tipo="auto_notice",
+                    payload_json={"reason": reason},
+                    lida=True,
+                )
+                return JSONResponse(status_code=200, content={
+                    "sucesso": True,
+                    "modo": modo,
+                    "reply": texto_aviso,
+                    "message": saved_notice,
+                })
+
+            # 3a. Loja fechada manualmente
+            if empresa_data.get("loja_fechada_manual"):
+                msg_fechada = str(empresa_data.get("msg_loja_fechada") or "").strip()
+                if not msg_fechada:
+                    msg_fechada = (
+                        f"Olá, *{nome_cliente.split()[0]}*! 🔒 No momento o *{nome_loja}* está fechado.\n\n"
+                        f"Você pode continuar explorando nosso cardápio e assim que abrirmos será um prazer atender seu pedido!"
+                    )
+                return await _send_auto_notice("loja_fechada", msg_fechada, cooldown_min=30, modo="fechada")
+
+            # 3b. IA desativada globalmente na loja
+            if empresa_data.get("agente_desabilitado"):
+                human_active = await supabase_service.has_recent_webchat_message(
+                    empresa_id=empresa_id,
+                    telefone=phone_number,
+                    role="human",
+                    minutes=15,
+                )
+                if human_active:
+                    return JSONResponse(status_code=200, content={"sucesso": True, "modo": "humano", "reply": None})
+
+                msg_ia_off = str(empresa_data.get("msg_ia_desativada") or "").strip()
+                if not msg_ia_off:
+                    msg_ia_off = (
+                        f"Recebemos sua mensagem, *{nome_cliente.split()[0]}*! 😊\n"
+                        f"No momento nosso atendimento está sendo feito diretamente pela equipe do *{nome_loja}*. "
+                        f"Aguarde só um instante que já vamos te responder por aqui!"
+                    )
+                return await _send_auto_notice("ia_desativada", msg_ia_off, cooldown_min=60, modo="humano")
+
+            # 3c. Transbordo humano individual (IA pausada só para este cliente)
             cliente_db = await supabase_service.get_cliente_whatsapp(empresa_id, phone_number)
             if cliente_db and cliente_db.get("transbordo_humano"):
                 pausa_ate_str = cliente_db.get("pausa_ia_ate")
@@ -926,7 +983,22 @@ async def webchat_send_message(request: Request):
                 if is_expired:
                     await supabase_service.set_transbordo_humano(empresa_id, phone_number, status=False)
                 else:
-                    return JSONResponse(status_code=200, content={"sucesso": True, "modo": "humano", "reply": None})
+                    human_active = await supabase_service.has_recent_webchat_message(
+                        empresa_id=empresa_id,
+                        telefone=phone_number,
+                        role="human",
+                        minutes=15,
+                    )
+                    if human_active:
+                        return JSONResponse(status_code=200, content={"sucesso": True, "modo": "humano", "reply": None})
+
+                    msg_humano = str(empresa_data.get("msg_ia_desativada") or "").strip()
+                    if not msg_humano:
+                        msg_humano = (
+                            f"Recebemos sua mensagem, *{nome_cliente.split()[0]}*! 😊 "
+                            f"Nossa equipe está acompanhando seu atendimento por aqui e já vai te responder."
+                        )
+                    return await _send_auto_notice("transbordo_humano", msg_humano, cooldown_min=60, modo="humano")
 
             # 4. Injeta contexto de canal WebChat (nome já confirmado + não repetir perguntas já respondidas)
             webchat_ctx_prefix = ""
