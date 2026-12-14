@@ -541,6 +541,25 @@ class AgentService:
                         if not cap:
                             cap = f"{prod_data.get('produto')} - R$ {prod_data.get('preco')}"
 
+                if img_url and instance == "webchat" and remote_jid:
+                    phone_clean = str(remote_jid).split("@")[0].strip()
+                    emp_id_num = int(default_user_id) if str(default_user_id).isdigit() else (
+                        int(str(session_id).split("_")[0]) if "_" in str(session_id) and str(session_id).split("_")[0].isdigit() else 0
+                    )
+                    if emp_id_num and phone_clean:
+                        saved_img = await supabase_service.save_webchat_message(
+                            empresa_id=emp_id_num,
+                            telefone=phone_clean,
+                            role="assistant",
+                            conteudo=cap or "Foto do produto",
+                            tipo="image",
+                            payload_json={"image_url": img_url, "produto_id": produto_id},
+                            lida=True,
+                        )
+                        if saved_img:
+                            return json.dumps({"sucesso": True, "mensagem": f"Foto do produto ID {produto_id} enviada no chat do cliente"}, ensure_ascii=False)
+                    return json.dumps({"sucesso": False, "erro": "Nao foi possivel enviar a foto no chat"}, ensure_ascii=False)
+
                 if img_url and instance and remote_jid:
                     success = await evolution_service.send_image_message(instance, remote_jid, img_url, cap)
                     if success:
