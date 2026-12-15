@@ -1079,16 +1079,20 @@ async def webchat_send_message(request: Request):
                 )
                 return await _send_auto_notice("limite_pedidos", msg_limite, cooldown_min=60, modo="humano")
 
-            # 4. Injeta contexto de canal WebChat (nome já confirmado + não repetir perguntas já respondidas)
-            webchat_ctx_prefix = ""
-            if nome_cliente and nome_cliente.lower() != "cliente":
-                webchat_ctx_prefix = (
-                    f"[CONTEXTO INTERNO WEBCHAT: Nome do cliente JÁ CONFIRMADO no cadastro inicial = '{nome_cliente}'. "
-                    f"NUNCA pergunte o nome do cliente novamente! "
-                    f"ATENÇÃO: Se o cliente já informou forma de pagamento (ex: PIX, cartão, dinheiro), entrega/retirada, "
-                    f"endereço ou acompanhamentos nesta mensagem ou no histórico anterior, NUNCA repita essas perguntas — "
-                    f"apenas confirme os dados já recebidos e avance direto para o fechamento.]\n"
-                )
+            # 4. Injeta contexto de canal WebChat (proíbe links antigos, incentiva resposta vendedora direta)
+            nome_rule = (
+                f"Nome do cliente JÁ CONFIRMADO no cadastro inicial = '{nome_cliente}'. NUNCA pergunte o nome do cliente novamente! "
+                if (nome_cliente and nome_cliente.lower() != "cliente")
+                else ""
+            )
+            webchat_ctx_prefix = (
+                f"[CONTEXTO INTERNO WEBCHAT — REGRA SOBERANA SOBRE QUALQUER OUTRA: {nome_rule}"
+                f"1) O cliente JÁ ESTÁ dentro do nosso aplicativo oficial (ProIA Pedir), que tem a aba 'Cardápio' com fotos e preços integrada na mesma tela! "
+                f"É EXPRESSAMENTE PROIBIDO enviar qualquer link/URL (NUNCA envie app.proia.com.br, pedir.proia.com.br ou qualquer http://). "
+                f"2) Quando o cliente disser 'Quero fazer um pedido' ou pedir para ver o cardápio, consulte rapidamente buscar_produtos e responda de forma calorosa, curta e vendedora: "
+                f"mostre 3 a 5 destaques principais da loja com preço e diga que ele pode pedir digitando/mandando áudio aqui mesmo ou escolher com fotos na aba *Cardápio* lá em cima! "
+                f"3) Se o cliente já informou forma de pagamento (PIX, cartão, dinheiro), entrega/retirada, endereço ou acompanhamentos, NUNCA repita essas perguntas — apenas confirme e avance para o fechamento.]\n"
+            )
             agent_input_text = f"{webchat_ctx_prefix}{user_message_text}"
 
             # Executa o mesmo Agente Inteligente com cascata de modelos
@@ -1131,6 +1135,8 @@ async def webchat_send_message(request: Request):
 
             clean_text = re.sub(r'!\[.*?\]\([^\)]+\)', '', reply_text or '')
             clean_text = re.sub(r'https?://\S+\.(?:jpg|jpeg|png|webp)', '', clean_text)
+            # Blindagem definitiva: jamais vazar link do cardápio antigo (app.proia.com.br) ou do próprio pedir dentro do WebChat
+            clean_text = re.sub(r'👉?\s*https?://(?:app|pedir)\.proia\.com\.br\S*', '', clean_text, flags=re.IGNORECASE)
             clean_text = re.sub(r'\n{3,}', '\n\n', clean_text).strip()
 
             # 5. Enriquece balão com PIX Copia-e-Cola clicável quando a IA mencionar PIX e a loja tiver chave_pix

@@ -369,7 +369,7 @@ class AgentService:
         user_id_empresa = empresa_data.get("user_id") or "72055e41-9f72-4dac-97c2-7b5109890b50"
         id_numerico_empresa = empresa_data.get("id", 43)
         slug_empresa = empresa_data.get("slug") or "cantinho-do-frango-assado"
-        cardapio_digital_url = f"https://app.proia.com.br/loja/{slug_empresa}"
+        cardapio_digital_url = f"https://pedir.proia.com.br/{id_numerico_empresa}"
         endereco_loja_oficial = empresa_rows.get("endereco", "R. Sao Francisco, 2249 - Lot. Mimoso Doeste I, Luis Eduardo Magalhaes - BA")
 
         chosen_model = model_override or settings.MODEL_NAME

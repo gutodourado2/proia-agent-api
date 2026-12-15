@@ -805,7 +805,8 @@ class AgentService:
         session_id = f"{id_numerico_empresa}_{phone_number}"
         
         slug_empresa = empresa_data.get("slug") or "cantinho-do-frango-assado"
-        cardapio_digital_url = f"https://app.proia.com.br/loja/{slug_empresa}"
+        cardapio_digital_url = f"https://pedir.proia.com.br/{id_numerico_empresa}"
+        is_webchat = (str(instance or "").lower() == "webchat")
         endereco_loja_oficial = empresa_rows.get("endereco", "R. Sao Francisco, 2249 - Lot. Mimoso Doeste I, Luis Eduardo Magalhaes - BA")
 
         chosen_profile_name = settings.ACTIVE_AGENT_PROFILE
@@ -869,8 +870,12 @@ class AgentService:
             f"Empresa UUID: {user_id_empresa}\n"
             f"Loja: {empresa_data.get('categoria', '')} {empresa_data.get('nome_empresa', '')}\n"
             f"Slug: {slug_empresa}\n"
-            f"Cardapio Digital: {cardapio_digital_url}\n"
-            f"Endereco Loja: {endereco_loja_oficial}\n"
+            + (
+                "Canal Atual: WEBCHAT PROIA PEDIR (O cliente JA esta dentro do aplicativo com a aba Cardapio integrada na tela! NUNCA envie links externos nem URLs de cardapio. Oriente-o a tocar na aba Cardapio ou apresente os principais produtos com precos aqui mesmo no chat.)\n"
+                if is_webchat
+                else f"Link de Pedido Rapido: {cardapio_digital_url}\n"
+            )
+            + f"Endereco Loja: {endereco_loja_oficial}\n"
             f"Cliente: {contact_name}\n"
             f"Telefone: {phone_number}\n"
             f"Enderecos Salvos do Cliente: {enderecos_salvos_str}\n"
