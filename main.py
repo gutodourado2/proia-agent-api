@@ -6,6 +6,7 @@ import random
 import asyncio
 import traceback
 import logging
+from urllib.parse import quote
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 import httpx
@@ -86,6 +87,7 @@ active_locks: Dict[str, asyncio.Lock] = {}
 PROCESSED_MESSAGE_CACHE: Dict[str, float] = {}
 SESSION_MESSAGE_TIMESTAMPS: Dict[str, List[float]] = {}
 SESSION_MESSAGE_TEXTS: Dict[str, List[str]] = {}
+SO_LINK_COOLDOWN: Dict[str, float] = {}
 
 BOT_AUTO_REPLY_MARKERS = (
     "mensagem automática",
@@ -415,6 +417,50 @@ async def process_whatsapp_message(body: Dict[str, Any], source: str = "webhook"
                     "WARN",
                     f"Agente DESABILITADO para a loja {empresa_id} ({empresa_data.get('nome_empresa')}). Ignorando mensagem de {remote_jid}.",
                     {"empresa_id": empresa_id, "remote_jid": remote_jid, "instance": instance},
+                )
+                return
+
+            # 8.5 MODO SÓ LINK (Redireciona do WhatsApp direto para o ProIA Pedir — 0 tokens, 95% mais leve!)
+            if empresa_data.get("modo_so_link"):
+                # Regra obrigatória: só envia o link quando a loja estiver marcada como ABERTA
+                if empresa_data.get("loja_fechada_manual"):
+                    await supabase_service.registrar_log(
+                        "INFO",
+                        f"[Modo So Link] Loja {empresa_id} fechada — nao enviando link para {phone_number}.",
+                        {"empresa_id": empresa_id, "phone_number": phone_number, "instance": instance},
+                    )
+                    return
+
+                # Cooldown de 6 horas por cliente para não fazer spam se ele mandar várias msgs seguidas
+                cd_key = f"{empresa_id}:{phone_number}"
+                now_ts = time.time()
+                last_sent = SO_LINK_COOLDOWN.get(cd_key, 0.0)
+                if now_ts - last_sent < 6 * 3600:
+                    return
+
+                SO_LINK_COOLDOWN[cd_key] = now_ts
+                if len(SO_LINK_COOLDOWN) > 5000:
+                    stale = [k for k, v in SO_LINK_COOLDOWN.items() if now_ts - v > 6 * 3600]
+                    for k in stale[:2000]:
+                        SO_LINK_COOLDOWN.pop(k, None)
+
+                # Pausa natural anti-ban antes de enviar o link
+                await asyncio.sleep(random.uniform(1.5, 2.8))
+
+                raw_first_name = str(push_name or "").strip().split()[0] if str(push_name or "").strip() else ""
+                safe_name = raw_first_name if (raw_first_name and raw_first_name.lower() not in ("cliente", "whatsapp")) else ""
+                link_pedir = f"https://pedir.proia.com.br/{empresa_id}?tel={phone_number}"
+                if safe_name:
+                    link_pedir += f"&nome={quote(safe_name[:30])}"
+
+                base_msg = str(empresa_data.get("msg_so_link") or "").strip() or "Use o link abaixo para realizar o seu pedido 👇"
+                final_link_msg = f"{base_msg}\n{link_pedir}"
+
+                sent_ok = await evolution_service.send_text_message(instance, remote_jid, final_link_msg)
+                await supabase_service.registrar_log(
+                    "INFO" if sent_ok else "WARN",
+                    f"[Modo So Link] Link enviado para {phone_number} na loja {empresa_id} (ok={sent_ok})",
+                    {"empresa_id": empresa_id, "phone_number": phone_number, "instance": instance},
                 )
                 return
 
