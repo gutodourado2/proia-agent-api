@@ -1136,7 +1136,7 @@ async def webchat_send_message(request: Request):
                 f"1) O cliente JÁ ESTÁ dentro do nosso aplicativo oficial (ProIA Pedir), que tem a aba 'Cardápio' com fotos e preços integrada na mesma tela! "
                 f"É EXPRESSAMENTE PROIBIDO enviar qualquer link/URL (NUNCA envie app.proia.com.br, pedir.proia.com.br ou qualquer http://). "
                 f"2) Quando o cliente disser 'Quero fazer um pedido' ou pedir para ver o cardápio, consulte rapidamente buscar_produtos e responda de forma calorosa, curta e vendedora: "
-                f"mostre 3 a 5 destaques principais da loja com preço e diga que ele pode pedir digitando/mandando áudio aqui mesmo ou escolher com fotos na aba *Cardápio* lá em cima! "
+                f"mostre 3 a 5 destaques principais da loja com preço e diga que ele pode pedir digitando/mandando áudio aqui mesmo ou tocar no botão *Ver Cardápio* logo abaixo para ver tudo com fotos e preços! "
                 f"3) Se o cliente já informou forma de pagamento (PIX, cartão, dinheiro), entrega/retirada, endereço ou acompanhamentos, NUNCA repita essas perguntas — apenas confirme e avance para o fechamento.]\n"
             )
             agent_input_text = f"{webchat_ctx_prefix}{user_message_text}"
@@ -1185,11 +1185,18 @@ async def webchat_send_message(request: Request):
             clean_text = re.sub(r'👉?\s*https?://(?:app|pedir)\.proia\.com\.br\S*', '', clean_text, flags=re.IGNORECASE)
             clean_text = re.sub(r'\n{3,}', '\n\n', clean_text).strip()
 
-            # 5. Enriquece balão com PIX Copia-e-Cola clicável quando a IA mencionar PIX e a loja tiver chave_pix
+            # 5. Enriquece balão com PIX Copia-e-Cola e botão interativo "Ver Cardápio"
             extra_payload: Dict[str, Any] = {}
             chave_pix = str(empresa_data.get("chave_pix") or "").strip()
             if chave_pix and "pix" in clean_text.lower():
                 extra_payload["pix_key"] = chave_pix
+
+            _menu_user_re = re.compile(
+                r"\b(card[aá]pio|menu|cat[aá]logo|op[cç][oõ]es|produtos?|tabela|pre[cç]os?|o\s+que\s+(voc[eê]s?\s+)?t[eê]m)\b",
+                re.IGNORECASE,
+            )
+            if _menu_user_re.search(user_message_text or "") or re.search(r"\bcard[aá]pio\b", clean_text, re.IGNORECASE):
+                extra_payload["show_menu_btn"] = True
 
             # 6. Se cliente enviou ÁUDIO, gera resposta TTS em memória (0 bytes no banco/Storage!)
             reply_audio_base64 = None
