@@ -986,10 +986,12 @@ class AgentService:
                 tools=TOOLS_SCHEMA,
                 tool_choice="auto",
                 temperature=0.3,
-                max_tokens=2048
+                max_tokens=4096
             )
 
-            response_msg = response.choices[0].message
+            choice = response.choices[0]
+            response_msg = choice.message
+            finish_reason = getattr(choice, "finish_reason", None)
             tool_calls = response_msg.tool_calls
 
             if not tool_calls:
@@ -998,7 +1000,19 @@ class AgentService:
                 clean_text = re.sub(r'!\[.*?\]\([^\)]+\)', '', raw_text)
                 clean_text = re.sub(r'https?://\S+\.(?:jpg|jpeg|png|webp)', '', clean_text)
                 clean_text = re.sub(r'\n{3,}', '\n\n', clean_text).strip()
-                
+
+                if not clean_text or finish_reason == "length":
+                    logger.warning(
+                        f"[Agent] Resposta inválida de {model_name} "
+                        f"(len={len(clean_text)}, finish_reason={finish_reason}) — acionando fallback."
+                    )
+                    await supabase_service.registrar_log(
+                        "WARNING",
+                        f"Resposta vazia/truncada de {model_name} (finish_reason={finish_reason})",
+                        {"session_id": session_id, "model": model_name, "len": len(clean_text)}
+                    )
+                    raise RuntimeError(f"Resposta vazia/truncada do modelo {model_name} (finish_reason={finish_reason})")
+
                 await self.save_message_to_history(session_id, "assistant", clean_text)
                 return clean_text
 
@@ -1040,7 +1054,7 @@ class AgentService:
                 messages=messages,
                 tool_choice="none",
                 temperature=0.3,
-                max_tokens=512
+                max_tokens=1536
             )
             final_content = final_res.choices[0].message.content or ""
             clean_final = re.sub(r'!\[.*?\]\([^\)]+\)', '', final_content)
