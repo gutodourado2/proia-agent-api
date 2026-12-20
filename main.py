@@ -447,11 +447,8 @@ async def process_whatsapp_message(body: Dict[str, Any], source: str = "webhook"
                 # Pausa natural anti-ban antes de enviar o link
                 await asyncio.sleep(random.uniform(1.5, 2.8))
 
-                raw_first_name = str(push_name or "").strip().split()[0] if str(push_name or "").strip() else ""
-                safe_name = raw_first_name if (raw_first_name and raw_first_name.lower() not in ("cliente", "whatsapp")) else ""
-                link_pedir = f"https://pedir.proia.com.br/{empresa_id}?tel={phone_number}"
-                if safe_name:
-                    link_pedir += f"&nome={quote(safe_name[:30])}"
+                # Link sempre limpo (sem ?tel=/?nome=) para evitar colisão de sessões caso encaminhado
+                link_pedir = f"https://pedir.proia.com.br/{empresa_id}"
 
                 base_msg = str(empresa_data.get("msg_so_link") or "").strip() or "Use o link abaixo para realizar o seu pedido 👇"
                 final_link_msg = f"{base_msg}\n{link_pedir}"
