@@ -1137,7 +1137,10 @@ async def webchat_send_message(request: Request):
                 f"É EXPRESSAMENTE PROIBIDO enviar qualquer link/URL (NUNCA envie app.proia.com.br, pedir.proia.com.br ou qualquer http://). "
                 f"2) Quando o cliente disser 'Quero fazer um pedido' ou pedir para ver o cardápio, consulte rapidamente buscar_produtos e responda de forma calorosa, curta e vendedora: "
                 f"mostre 3 a 5 destaques principais da loja com preço e diga que ele pode pedir digitando/mandando áudio aqui mesmo ou tocar no botão *Ver Cardápio* logo abaixo para ver tudo com fotos e preços! "
-                f"3) Se o cliente já informou forma de pagamento (PIX, cartão, dinheiro), entrega/retirada, endereço ou acompanhamentos, NUNCA repita essas perguntas — apenas confirme e avance para o fechamento.]\n"
+                f"3) Se o cliente já informou forma de pagamento (PIX, cartão, dinheiro), entrega/retirada, endereço ou acompanhamentos, NUNCA repita essas perguntas — apenas confirme e avance para o fechamento. "
+                f"4) COMPROVANTE PIX (REGRA CRÍTICA): "
+                f"Quando o cliente enviar um comprovante PIX validado aqui no chat, CRIE O PEDIDO IMEDIATAMENTE usando `criar_pedido_completo` com `p_forma_pagamento='PIX Pago'` (NUNCA coloque 'PIX na entrega' quando já foi pago!). "
+                f"Se o cliente disser que já fez o PIX e mandou o comprovante no WhatsApp ou não conseguir enviar a imagem aqui no chat, NUNCA trave o pedido: crie o pedido imediatamente com `p_forma_pagamento='PIX (conferir comprovante)'` e coloque nas observações 'Cliente informou PIX pago / comprovante enviado no WhatsApp — conferir antes de despachar', avisando com gentileza que o pedido já foi enviado para a cozinha e a loja vai conferir o PIX!]\n"
             )
             agent_input_text = f"{webchat_ctx_prefix}{user_message_text}"
 
@@ -1190,6 +1193,8 @@ async def webchat_send_message(request: Request):
             chave_pix = str(empresa_data.get("chave_pix") or "").strip()
             if chave_pix and "pix" in clean_text.lower():
                 extra_payload["pix_key"] = chave_pix
+                if any(k in clean_text.lower() for k in ("chave", "comprovante", "pague", "pagar agora")):
+                    extra_payload["show_receipt_btn"] = True
 
             _menu_user_re = re.compile(
                 r"\b(card[aá]pio|menu|cat[aá]logo|op[cç][oõ]es|produtos?|tabela|pre[cç]os?|o\s+que\s+(voc[eê]s?\s+)?t[eê]m)\b",
