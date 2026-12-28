@@ -543,4 +543,86 @@ class SupabaseService:
                 logger.warning(f"Erro em count_recent_orders_for_phone: {e}")
         return 0
 
+    async def get_ultimo_pedido_cliente(self, empresa_id: int, telefone: str) -> Optional[Dict[str, Any]]:
+        """Busca o pedido mais recente do cliente nessa loja."""
+        tel_limpo = re.sub(r'\D', '', str(telefone or ''))
+        last8 = tel_limpo[-8:] if len(tel_limpo) >= 8 else tel_limpo
+        if not last8:
+            return None
+        url = (
+            f"{self.base_url}/rest/v1/pedidos"
+            f"?empresa_id=eq.{int(empresa_id)}"
+            f"&telefone_cliente=ilike.*{last8}"
+            f"&select=id,valor_total,status,created_at,nome_cliente,cpf_nota"
+            f"&order=id.desc&limit=1"
+        )
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            try:
+                res = await client.get(url, headers=self.headers)
+                rows = res.json() if res.status_code == 200 else []
+                return rows[0] if isinstance(rows, list) and rows else None
+            except Exception as e:
+                logger.warning(f"Erro em get_ultimo_pedido_cliente: {e}")
+                return None
+
+    async def emitir_ou_obter_cupom_fiscal(
+        self,
+        empresa_id: int,
+        pedido_id: int,
+        cpf_cliente: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Chama a Edge Function fiscal-api para emitir (ou obter já emitida) a NFC-e do pedido e enfileirar na térmica."""
+        emp_id = int(empresa_id)
+        ped_id = int(pedido_id)
+        cpf_digits = re.sub(r'\D', '', str(cpf_cliente or ''))
+
+        async with httpx.AsyncClient(timeout=35.0) as client:
+            # 1. Verifica se o módulo fiscal está ativo para a empresa
+            cfg_url = f"{self.base_url}/rest/v1/empresa_fiscal?empresa_id=eq.{emp_id}&select=ativo,ambiente&limit=1"
+            cfg_res = await client.get(cfg_url, headers=self.headers)
+            cfg_rows = cfg_res.json() if cfg_res.status_code == 200 else []
+            cfg = cfg_rows[0] if isinstance(cfg_rows, list) and cfg_rows else None
+            if not cfg or not cfg.get("ativo"):
+                return {
+                    "sucesso": False,
+                    "erro": "FISCAL_INATIVO",
+                    "mensagem": "Esta loja ainda não está com a emissão de Cupom Fiscal (NFC-e) ativada.",
+                }
+
+            # 2. Se CPF foi informado, salva em pedidos.cpf_nota
+            if len(cpf_digits) in (11, 14):
+                try:
+                    await client.patch(
+                        f"{self.base_url}/rest/v1/pedidos?id=eq.{ped_id}&empresa_id=eq.{emp_id}",
+                        headers=self.headers,
+                        json={"cpf_nota": cpf_digits},
+                    )
+                except Exception as e_cpf:
+                    logger.warning(f"Aviso ao gravar cpf_nota no pedido #{ped_id}: {e_cpf}")
+
+            # 3. Chama Edge Function fiscal-api com autenticação interna (service_role)
+            fn_url = f"{self.base_url}/functions/v1/fiscal-api"
+            fn_headers = {
+                "Content-Type": "application/json",
+                "apikey": settings.SUPABASE_SERVICE_ROLE_KEY,
+                "Authorization": f"Bearer {settings.SUPABASE_SERVICE_ROLE_KEY}",
+                "x-internal-key": settings.SUPABASE_SERVICE_ROLE_KEY,
+            }
+            payload: Dict[str, Any] = {
+                "action": "emitir_nfce",
+                "empresa_id": emp_id,
+                "pedido_id": ped_id,
+            }
+            if len(cpf_digits) in (11, 14):
+                payload["cliente_cpf"] = cpf_digits
+
+            resp = await client.post(fn_url, headers=fn_headers, json=payload)
+            data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+            if resp.status_code >= 400 or not data.get("sucesso"):
+                return {
+                    "sucesso": False,
+                    "erro": data.get("erro") or f"Falha HTTP {resp.status_code} ao emitir cupom fiscal.",
+                }
+            return data
+
 supabase_service = SupabaseService()

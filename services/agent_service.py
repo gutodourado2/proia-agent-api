@@ -219,6 +219,21 @@ TOOLS_SCHEMA = [
     {
         "type": "function",
         "function": {
+            "name": "solicitar_cupom_fiscal",
+            "description": "Emite ou recupera o Cupom Fiscal Eletronico (NFC-e / DANFE PDF) de um pedido do cliente e envia para a impressora termica da loja. Use sempre que o cliente pedir cupom fiscal, nota fiscal ou CPF na nota de um pedido.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "p_pedido_id": {"type": "integer", "description": "ID do pedido (opcional — se omitido usa o pedido mais recente do cliente)"},
+                    "p_cpf_cliente": {"type": "string", "description": "CPF (11 digitos) do cliente caso ele tenha pedido CPF na nota (opcional)"}
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "escalar_atendimento_humano",
             "description": "ATENCAO: USAR APENAS SE O CLIENTE PEDIR EXPLICITAMENTE PARA FALAR COM UM ATENDENTE HUMANO.",
             "parameters": {
@@ -329,6 +344,11 @@ Você é o atendente virtual inteligente do __EMPRESA_NOME__ (Modo Staging/Calib
 📲 REGRA DA CHAVE PIX & COMPROVANTE:
 - Se o cliente disser "PIX na entrega", "PIX na retirada" ou apenas "PIX" (sem solicitar a chave para pagar adiantado): registre `p_forma_pagamento: "PIX na entrega"` (ou `"PIX na retirada"`), NÃO envie chave PIX e NÃO marque como pago.
 - SÓ envie a chave PIX se o cliente optar por pagar adiantado e solicitar o PIX. Se enviou a chave, SÓ gere o pedido após receber e validar o comprovante, registrando `p_forma_pagamento: "PIX Pago"` e `"PIX PAGO (Comprovante validado)"` em `p_observacoes`.
+
+🧾 REGRA DE CUPOM FISCAL (NFC-e) E NF-e GRANDE (CNPJ):
+- Se o cliente pedir **cupom fiscal, nota fiscal ou CPF na nota** de um pedido já criado, chame `solicitar_cupom_fiscal` (passando `p_cpf_cliente` se ele informar o CPF).
+- Quando a ferramenta retornar `tag_cupom` (formato `[CUPOM_FISCAL:...]`), INCLUA EXATAMENTE essa tag no final da sua resposta para que o chat exiba o botão oficial de abrir/baixar o DANFE PDF.
+- Se o cliente pedir **Nota Fiscal Grande (NF-e Modelo 55 / A4 para empresa com CNPJ)**, peça o CNPJ e Razão Social e informe que a equipe da loja emitirá a NF-e A4 pelo sistema e enviará o PDF/XML.
 """
 
 class AgentService:
@@ -763,6 +783,53 @@ class AgentService:
                 tipo_upd = "retirada" if (not end_upd or "retirada" in end_upd.lower()) else "entrega"
                 self._normalize_pix_payment_args(args, tipo_upd, user_message, history, pedido_existente=pedido_alvo)
                 res = await supabase_service.atualizar_pedido_completo(args)
+            elif name == "solicitar_cupom_fiscal":
+                emp_prefix = session_id.split("_")[0] if (session_id and "_" in session_id) else ""
+                emp_id_num = int(emp_prefix) if emp_prefix.isdigit() else (int(default_user_id) if str(default_user_id).isdigit() else 43)
+                phone_clean = remote_jid.split("@")[0] if remote_jid else (session_id.split("_", 1)[1] if (session_id and "_" in session_id) else "")
+                ped_id = int(args.get("p_pedido_id") or 0)
+                if ped_id <= 0 and pedido_ativo_hoje and pedido_ativo_hoje.get("id"):
+                    ped_id = int(pedido_ativo_hoje["id"])
+                if ped_id <= 0 and phone_clean:
+                    ult = await supabase_service.get_ultimo_pedido_cliente(emp_id_num, phone_clean)
+                    if ult and ult.get("id"):
+                        ped_id = int(ult["id"])
+                if ped_id <= 0:
+                    res = {
+                        "sucesso": False,
+                        "erro": "SEM_PEDIDO",
+                        "orientacao_para_o_agente": "O cliente ainda não tem um pedido registrado para emitir o cupom fiscal. Pergunte se ele deseja fechar o pedido primeiro ou informar o número do pedido.",
+                    }
+                else:
+                    cpf_cli = args.get("p_cpf_cliente") or ""
+                    cupom_res = await supabase_service.emitir_ou_obter_cupom_fiscal(
+                        empresa_id=emp_id_num,
+                        pedido_id=ped_id,
+                        cpf_cliente=cpf_cli,
+                    )
+                    if cupom_res.get("sucesso") and isinstance(cupom_res.get("nota"), dict):
+                        nota = cupom_res["nota"]
+                        danfe_url = nota.get("danfe_url") or ""
+                        num_nota = nota.get("numero") or ""
+                        amb_nota = nota.get("ambiente") or ""
+                        tag_cupom = f"[CUPOM_FISCAL:{danfe_url}|{num_nota}|{amb_nota}]" if danfe_url else ""
+                        res = {
+                            "sucesso": True,
+                            "pedido_id": ped_id,
+                            "numero_nota": num_nota,
+                            "ambiente": amb_nota,
+                            "danfe_url": danfe_url,
+                            "impresso_na_loja": bool(cupom_res.get("fila_impressao_id")),
+                            "tag_cupom": tag_cupom,
+                            "orientacao_para_o_agente": (
+                                f"Cupom Fiscal NFC-e #{num_nota} do Pedido #{ped_id} pronto! "
+                                f"Responda de forma curta e amigável confirmando a emissão e INCLUA EXATAMENTE a tag {tag_cupom} no final da resposta."
+                                if tag_cupom
+                                else f"Cupom Fiscal NFC-e #{num_nota} emitido com sucesso para o Pedido #{ped_id}."
+                            ),
+                        }
+                    else:
+                        res = cupom_res
             elif name == "escalar_atendimento_humano":
                 if settings.ENABLE_JEV_GATEWAY:
                     needs_human = await jev_service.verify_human_escalation(

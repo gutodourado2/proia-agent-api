@@ -1185,8 +1185,17 @@ async def webchat_send_message(request: Request):
             clean_text = re.sub(r'👉?\s*https?://(?:app|pedir)\.proia\.com\.br\S*', '', clean_text, flags=re.IGNORECASE)
             clean_text = re.sub(r'\n{3,}', '\n\n', clean_text).strip()
 
-            # 5. Enriquece balão com PIX Copia-e-Cola e botão interativo "Ver Cardápio"
+            # 5. Enriquece balão com PIX Copia-e-Cola, Cupom Fiscal (NFC-e) e botão interativo "Ver Cardápio"
             extra_payload: Dict[str, Any] = {}
+            cupom_match = re.search(r'\[CUPOM_FISCAL:([^|\]]+)(?:\|([^|\]]*))?(?:\|([^\]]*))?\]', clean_text)
+            if cupom_match:
+                extra_payload["cupom_fiscal"] = {
+                    "danfe_url": (cupom_match.group(1) or "").strip(),
+                    "numero": (cupom_match.group(2) or "").strip(),
+                    "ambiente": (cupom_match.group(3) or "").strip(),
+                }
+                clean_text = clean_text.replace(cupom_match.group(0), "").strip()
+
             chave_pix = str(empresa_data.get("chave_pix") or "").strip()
             if chave_pix and "pix" in clean_text.lower():
                 extra_payload["pix_key"] = chave_pix
