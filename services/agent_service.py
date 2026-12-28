@@ -160,6 +160,7 @@ TOOLS_SCHEMA = [
                     "p_telefone_cliente": {"type": "string"},
                     "p_nome_cliente": {"type": "string", "description": "Nome do cliente"},
                     "p_observacoes": {"type": "string", "description": "Observacoes do pedido (ex: Pagamento via PIX na entrega, PIX PAGO (Comprovante validado), troco, horario de retirada)"},
+                    "p_cpf_nota": {"type": "string", "description": "CPF (11 digitos) ou CNPJ (14 digitos) caso o cliente tenha pedido CPF na nota fiscal (opcional)"},
                     "p_forcar_novo": {"type": "boolean", "description": "Passe true para forcar a criacao de um NOVO PEDIDO (#ID Novo) quando for uma nova compra separada, mudar de retirada para entrega, ou se o pedido anterior tiver mais de 20 minutos."}
                 },
                 "required": ["p_empresa_id", "p_itens", "p_endereco_entrega", "p_forma_pagamento", "p_taxa_entrega", "p_telefone_cliente", "p_nome_cliente"]
