@@ -612,13 +612,15 @@ class SupabaseService:
                 except Exception as e_cpf:
                     logger.warning(f"Aviso ao gravar cpf_nota no pedido #{ped_id}: {e_cpf}")
 
-            # 3. Chama Edge Function fiscal-api com autenticação interna (service_role)
+            # 3. Chama Edge Function fiscal-api com autenticação interna (fiscal_api_key de sa_segredos)
+            segredos = await self.get_segredos(["fiscal_api_key"])
+            fiscal_internal_key = str(segredos.get("fiscal_api_key") or "").strip() or settings.SUPABASE_SERVICE_ROLE_KEY
             fn_url = f"{self.base_url}/functions/v1/fiscal-api"
             fn_headers = {
                 "Content-Type": "application/json",
                 "apikey": settings.SUPABASE_SERVICE_ROLE_KEY,
                 "Authorization": f"Bearer {settings.SUPABASE_SERVICE_ROLE_KEY}",
-                "x-internal-key": settings.SUPABASE_SERVICE_ROLE_KEY,
+                "x-internal-key": fiscal_internal_key,
             }
             payload: Dict[str, Any] = {
                 "action": "emitir_nfce",
