@@ -912,11 +912,18 @@ class AgentService:
 
         enderecos_salvos_str = "Nenhum endereço salvo anteriormente."
         if isinstance(enderecos_res, dict) and enderecos_res.get("sucesso") and isinstance(enderecos_res.get("enderecos"), list):
-            end_list = enderecos_res["enderecos"]
+            end_list = [
+                e for e in enderecos_res["enderecos"]
+                if isinstance(e, dict)
+                and "retirada" not in str(e.get("endereco_formatado") or "").lower()
+            ]
             if len(end_list) > 0:
                 end_principal = end_list[0]
                 end_fmt = end_principal.get("endereco_formatado") or f"{end_principal.get('rua', '')}, {end_principal.get('numero', '')} - {end_principal.get('bairro', '')}"
-                enderecos_salvos_str = f"Endereço salvo do cliente: {end_fmt}"
+                enderecos_salvos_str = (
+                    f"ENDEREÇO SALVO ENCONTRADO: {end_fmt} "
+                    f"(OBRIGATÓRIO: se o cliente quiser entrega, confirme primeiro se pode entregar neste endereço salvo antes de pedir um endereço novo!)"
+                )
 
         eh_cliente_novo = (len(history) == 0 and pedido_ativo_hoje is None)
         prompt_customizado_loja = empresa_data.get("prompt_customizado") or empresa_data.get("regras_adicionais") or ""

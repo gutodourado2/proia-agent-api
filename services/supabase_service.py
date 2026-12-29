@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -577,12 +578,23 @@ class SupabaseService:
         cpf_digits = re.sub(r'\D', '', str(cpf_cliente or ''))
 
         async with httpx.AsyncClient(timeout=35.0) as client:
-            # 1. Verifica se o módulo fiscal está ativo para a empresa
+            # 1. Verifica se o módulo fiscal está liberado pelo SuperAdmin e ativo (ou em modo simulacao/Sandbox)
+            emp_url = f"{self.base_url}/rest/v1/empresa?id=eq.{emp_id}&select=fiscal_liberado&limit=1"
             cfg_url = f"{self.base_url}/rest/v1/empresa_fiscal?empresa_id=eq.{emp_id}&select=ativo,ambiente&limit=1"
-            cfg_res = await client.get(cfg_url, headers=self.headers)
+            emp_res, cfg_res = await asyncio.gather(
+                client.get(emp_url, headers=self.headers),
+                client.get(cfg_url, headers=self.headers),
+            )
+            emp_rows = emp_res.json() if emp_res.status_code == 200 else []
+            emp_row = emp_rows[0] if isinstance(emp_rows, list) and emp_rows else None
             cfg_rows = cfg_res.json() if cfg_res.status_code == 200 else []
             cfg = cfg_rows[0] if isinstance(cfg_rows, list) and cfg_rows else None
-            if not cfg or not cfg.get("ativo"):
+
+            fiscal_liberado = bool(emp_row and emp_row.get("fiscal_liberado"))
+            ambiente = str((cfg or {}).get("ambiente") or "").lower()
+            fiscal_ativo = bool(cfg and (cfg.get("ativo") or ambiente == "simulacao"))
+
+            if not fiscal_liberado or not fiscal_ativo:
                 return {
                     "sucesso": False,
                     "erro": "FISCAL_INATIVO",
